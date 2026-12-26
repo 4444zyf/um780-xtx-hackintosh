@@ -1,0 +1,4965 @@
+diff --git a/crates/reims-ctl/src/bluetooth_sharing.rs b/crates/reims-ctl/src/bluetooth_sharing.rs
+index 7f54805..eae03e5 100644
+--- a/crates/reims-ctl/src/bluetooth_sharing.rs
++++ b/crates/reims-ctl/src/bluetooth_sharing.rs
+@@ -86,8 +86,10 @@ reims-ctl installs two system services, once, with sudo:
+ They run only while they are needed. Only programs you run can reach them.
+ Bluetooth's runs as root and may control network and Bluetooth adapters.
+ AirDrop's may change this host's network settings, which it needs to share the Wi-Fi card. It
+-touches your Wi-Fi card only, and can read AirDrop's own radio frames and no other traffic. For now
+-it leaves the card alone while this host uses it for a Wi-Fi connection or a hotspot.
++touches your Wi-Fi card only, and can read AirDrop's own radio frames and no other traffic. It
++leaves the card alone while this host runs a hotspot, and while this host uses it for Wi-Fi unless
++its driver supports coexistence (experimental Intel iwlmvm 2.4/5 GHz coexistence tears down AirDrop
++before host reconnects).
+ This host goes on using its Bluetooth and Wi-Fi. Its Bluetooth devices drop for a few seconds when a
+ VM starts to share them, and again when the service ends, 5 minutes after the last VM stopped.
+ A VM with wireless on can connect to Bluetooth devices you paired with this host, such as headphones
+@@ -222,6 +224,10 @@ struct Part<'a> {
+     /// The shell's line an install runs once these files are in place, before the service can
+     /// start: empty, or a line that ends well.
+     settle: String,
++    /// The shell's lines run during rollback before the previous units are enabled again.
++    rollback: String,
++    /// The shell's lines run on exit (success or failure) to remove staging leftovers.
++    cleanup: String,
+ }
+ 
+ /// The files the services are made of, and what they are found by: the host's own, or a test's.
+@@ -538,6 +544,8 @@ impl Files {
+             service,
+             size,
+             settle,
++            rollback: String::new(),
++            cleanup: String::new(),
+         }
+     }
+ 
+@@ -547,8 +555,11 @@ impl Files {
+     fn airdrop_part(&self, user: u32, size: u64) -> Part<'_> {
+         let own = format!(
+             "{KEEPS_OFF}\n\
+-             DynamicUser=yes\n\
++             User=reims-awdl\n\
++             Group=reims-awdl\n\
+              StateDirectory={}\n\
++             StateDirectoryMode=0700\n\
++             UMask=0077\n\
+              AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW\n\
+              CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW\n\
+              NoNewPrivileges=yes\n\
+@@ -562,6 +573,56 @@ impl Files {
+             airdrop::NAME
+         );
+         let service = &self.airdrop;
++        let kept = quoted(&self.airdrop_kept[1]);
++        let expected_private = quoted(&self.airdrop_kept[0]);
++        let settle = format!(
++            "kept={kept}\n\
++             expected_private={expected_private}\n\
++             if id -u reims-awdl >/dev/null 2>&1; then\n\
++                 [ \"$(id -u reims-awdl)\" != 0 ]\n\
++                 getent group reims-awdl >/dev/null 2>&1\n\
++                 [ \"$(id -gn reims-awdl)\" = reims-awdl ]\n\
++                 case \"$(getent passwd reims-awdl | cut -d: -f7)\" in\n\
++                     */nologin|/bin/false|/usr/bin/false) : ;;\n\
++                     *) exit 1 ;;\n\
++                 esac\n\
++             else\n\
++                 useradd --system --user-group --no-create-home --shell /usr/sbin/nologin reims-awdl\n\
++             fi\n\
++             rm -rf -- \"$kept.new\" \"$kept.old_link\"\n\
++             if [ -L \"$kept\" ]; then\n\
++                 legacy=\"$(readlink -f \"$kept\" || :)\"\n\
++                 want_private=\"$(readlink -f \"$expected_private\" 2>/dev/null || printf %s \"$expected_private\")\"\n\
++                 test -n \"$legacy\"\n\
++                 test \"$legacy\" = \"$want_private\"\n\
++                 mkdir -p -m 0700 \"$kept.new\"\n\
++                 if [ -f \"$legacy/cards\" ]; then\n\
++                     cp -p \"$legacy/cards\" \"$kept.new/cards\"\n\
++                     chmod 0600 \"$kept.new/cards\"\n\
++                 fi\n\
++                 chown -R reims-awdl:reims-awdl \"$kept.new\"\n\
++                 chmod 0700 \"$kept.new\"\n\
++                 mv -f \"$kept\" \"$kept.old_link\"\n\
++                 mv -f \"$kept.new\" \"$kept\"\n\
++             else\n\
++                 mkdir -p -m 0700 \"$kept\"\n\
++                 chown -R reims-awdl:reims-awdl \"$kept\"\n\
++                 chmod 0700 \"$kept\"\n\
++                 if [ -f \"$kept/cards\" ]; then chmod 0600 \"$kept/cards\"; fi\n\
++             fi\n"
++        );
++        let rollback = format!(
++            "kept={kept}\n\
++             if [ -L \"$kept.old_link\" ]; then\n\
++                 rm -rf -- \"$kept\"\n\
++                 mv -f \"$kept.old_link\" \"$kept\"\n\
++             fi\n\
++             rm -rf -- \"$kept.new\"\n"
++        );
++        let cleanup = format!(
++            "kept={kept}\n\
++             rm -rf -- \"$kept.new\" \"$kept.old_link\"\n"
++        );
+         Part {
+             socket_text: service
+                 .socket_text("The AirDrop service's socket for reims-ctl's VMs", user),
+@@ -571,7 +632,9 @@ impl Files {
+             ),
+             service,
+             size,
+-            settle: String::new(),
++            settle,
++            rollback,
++            cleanup,
+         }
+     }
+ 
+@@ -793,6 +856,8 @@ fn install_script(parts: &[Part]) -> String {
+         };
+         services.iter().map(line).collect::<String>()
+     };
++    let rollback: String = parts.iter().map(|p| p.rollback.as_str()).collect();
++    let cleanup: String = parts.iter().map(|p| p.cleanup.as_str()).collect();
+     // What goes back, once the first of it has gone.
+     let back = [
+         own(&|s, unit, _| {
+@@ -802,6 +867,7 @@ fn install_script(parts: &[Part]) -> String {
+             )
+         }),
+         format!("systemctl stop {both}\n"),
++        rollback,
+         lines(&|f| format!("if [ -e {f}.old ]; then mv -f {f}.old {f}; else rm -f {f}; fi\n")),
+         "systemctl daemon-reload\n".into(),
+         own(&|s, unit, both| {
+@@ -835,6 +901,7 @@ fn install_script(parts: &[Part]) -> String {
+          echo 'The install failed before it changed anything.' >&2\n\
+          fi\n\
+          rm -f {all}{beside}\n\
++         {cleanup}\
+          exit $r\n\
+          }}\n\
+          trap finish EXIT\n\
+diff --git a/crates/reims-ctl/src/bluetooth_sharing/tests.rs b/crates/reims-ctl/src/bluetooth_sharing/tests.rs
+index d824f07..ca33714 100644
+--- a/crates/reims-ctl/src/bluetooth_sharing/tests.rs
++++ b/crates/reims-ctl/src/bluetooth_sharing/tests.rs
+@@ -220,6 +220,9 @@ fn run_failing(sh: &str, root: &Path, script: &str, input: Stdio, verb: &str) ->
+         );
+         crate::testenv::program(&bin.join(tool), &stand_in);
+     }
++    for tool in ["useradd", "chown"] {
++        crate::testenv::program(&bin.join(tool), "#!/bin/sh\nexit 0\n");
++    }
+     let path = format!("{}:/usr/bin:/bin", bin.display());
+     let status = Command::new(sh)
+         .args(["-c", script])
+@@ -360,6 +363,7 @@ fn airdrops_service_comes_and_goes_with_it() {
+     let [kept, link] = &files.airdrop_kept;
+     fs::create_dir_all(kept).unwrap();
+     fs::write(kept.join("cards"), "").unwrap();
++    let _ = fs::remove_dir_all(link);
+     symlink(kept, link).unwrap();
+     let (done, ran) = run(&env.root, &files.remove_script(), Stdio::null());
+     assert!(done);
+@@ -587,6 +591,7 @@ fn a_renewal_replaces_the_older_services_alone() {
+     let [kept, link] = &files.airdrop_kept;
+     fs::create_dir_all(kept).unwrap();
+     fs::write(kept.join("cards"), "a card, for good").unwrap();
++    let _ = fs::remove_dir_all(link);
+     symlink(kept, link).unwrap();
+     fs::write(&bluetooth, "b2").unwrap();
+     fs::write(&airdrop, "a2 longer").unwrap();
+@@ -827,7 +832,11 @@ fn what_is_installed_is_what_was_said() {
+         format!("/var/lib/{}", airdrop::NAME),
+     ];
+     assert_eq!(files.airdrop_kept, places.map(PathBuf::from));
+-    assert!(airdrop.contains("DynamicUser=yes\n"));
++    assert!(airdrop.contains("User=reims-awdl\n"));
++    assert!(airdrop.contains("Group=reims-awdl\n"));
++    assert!(airdrop.contains("StateDirectoryMode=0700\n"));
++    assert!(airdrop.contains("UMask=0077\n"));
++    assert!(files.airdrop_part(1000, 1).settle.contains("reims-awdl"));
+     // By this line a reims-ctl knows that it may ask the program beside it.
+     assert!(airdrop.lines().any(|line| line == KEEPS_OFF));
+     assert!(airdrop.contains("CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW\n"));
+@@ -879,3 +888,126 @@ fn other_hosts_have_no_service() {
+     assert_eq!(remove(host).unwrap_err().to_string(), ONLY_LINUX);
+     assert_eq!(status(host), ONLY_LINUX);
+ }
++
++#[test]
++fn airdrop_migration_failure_during_and_after_restores_legacy_symlink() {
++    let env = crate::testenv::Env::new("bluetooth-airdrop-rollback");
++    let files = files(&env.root);
++    let [kept, link] = &files.airdrop_kept;
++    let outside = env.root.join("outside");
++    let carried = env.root.join("both");
++    fs::write(&carried, "b1a1").unwrap();
++    let opened = || Stdio::from(fs::File::open(&carried).unwrap());
++    let script = || {
++        install_script(&[files.bluetooth_part(1000, 2), files.airdrop_part(1000, 2)])
++    };
++    let no_leftovers = || {
++        let parent = link.parent().unwrap();
++        let name = link.file_name().unwrap().to_string_lossy();
++        !parent.join(format!("{name}.new")).exists()
++            && fs::symlink_metadata(parent.join(format!("{name}.old_link"))).is_err()
++    };
++
++    // 1. Unexpected symlink target fails without modifying the symlink.
++    fs::create_dir_all(&outside).unwrap();
++    symlink(&outside, link).unwrap();
++    assert!(!run(&env.root, &script(), opened()).0);
++    assert_eq!(fs::read_link(link).unwrap(), outside);
++    assert!(no_leftovers());
++    fs::remove_file(link).unwrap();
++
++    // 1b. Broken symlink with missing intermediate dir (empty readlink -f) aborts under set -e in sh/dash without touching link.
++    let broken_target = env.root.join("missing-dir/missing-private");
++    symlink(&broken_target, link).unwrap();
++    for sh in ["/bin/sh", "/bin/dash"].into_iter().filter(|s| Path::new(s).exists()) {
++        assert!(!run_failing(sh, &env.root, &script(), opened(), "nothing").0);
++        assert!(fs::symlink_metadata(link).unwrap().file_type().is_symlink());
++        assert_eq!(fs::read_link(link).unwrap(), broken_target);
++        assert!(no_leftovers());
++    }
++    fs::remove_file(link).unwrap();
++
++    // 2. Failing chown during staging leaves the valid legacy symlink untouched.
++    fs::create_dir_all(kept).unwrap();
++    fs::write(kept.join("cards"), "a card, for good").unwrap();
++    symlink(kept, link).unwrap();
++    let bin = env.root.join("bin");
++    fs::create_dir_all(&bin).unwrap();
++    for tool in ["systemctl", "restorecon", "useradd"] {
++        crate::testenv::program(&bin.join(tool), "#!/bin/sh\nexit 0\n");
++    }
++    crate::testenv::program(&bin.join("chown"), "#!/bin/sh\nexit 1\n");
++    let path = format!("{}:/usr/bin:/bin", bin.display());
++    let status = Command::new("/bin/sh")
++        .args(["-c", &script()])
++        .env("PATH", path)
++        .stdin(opened())
++        .status()
++        .unwrap();
++    assert!(!status.success());
++    assert!(fs::symlink_metadata(link).unwrap().file_type().is_symlink());
++    assert_eq!(fs::read_link(link).unwrap(), *kept);
++    assert_eq!(
++        fs::read_to_string(kept.join("cards")).unwrap(),
++        "a card, for good"
++    );
++    assert!(no_leftovers());
++
++    // 3. Failure after migration (systemctl enable) restores the legacy symlink and cards.
++    let (done, _) = run_failing("/bin/sh", &env.root, &script(), opened(), "enable");
++    assert!(!done);
++    assert!(fs::symlink_metadata(link).unwrap().file_type().is_symlink());
++    assert_eq!(fs::read_link(link).unwrap(), *kept);
++    assert_eq!(
++        fs::read_to_string(kept.join("cards")).unwrap(),
++        "a card, for good"
++    );
++    assert!(no_leftovers());
++
++    // 4. Subsequent normal install completes migration cleanly.
++    let (done, _) = run(&env.root, &script(), opened());
++    assert!(done);
++    let meta = fs::symlink_metadata(link).unwrap();
++    assert!(meta.file_type().is_dir() && !meta.file_type().is_symlink());
++    assert_eq!(
++        fs::read_to_string(link.join("cards")).unwrap(),
++        "a card, for good"
++    );
++    assert!(no_leftovers());
++}
++
++#[test]
++fn airdrop_refuses_interactive_reims_awdl_account() {
++    let env = crate::testenv::Env::new("bluetooth-airdrop-account");
++    let files = files(&env.root);
++    let [kept, link] = &files.airdrop_kept;
++    fs::create_dir_all(kept).unwrap();
++    fs::write(kept.join("cards"), "keep").unwrap();
++    symlink(kept, link).unwrap();
++    let carried = env.root.join("both");
++    fs::write(&carried, "b1a1").unwrap();
++    let script = install_script(&[files.bluetooth_part(1000, 2), files.airdrop_part(1000, 2)]);
++    let bin = env.root.join("bin");
++    fs::create_dir_all(&bin).unwrap();
++    for tool in ["systemctl", "restorecon", "useradd", "chown"] {
++        crate::testenv::program(&bin.join(tool), "#!/bin/sh\nexit 0\n");
++    }
++    crate::testenv::program(
++        &bin.join("id"),
++        "#!/bin/sh\nif [ \"$1\" = \"-u\" ]; then echo 1000; else echo reims-awdl; fi\n",
++    );
++    crate::testenv::program(
++        &bin.join("getent"),
++        "#!/bin/sh\nif [ \"$1\" = group ]; then echo reims-awdl:x:1000:; else echo reims-awdl:x:1000:1000::/nonexistent:/bin/bash; fi\n",
++    );
++    let path = format!("{}:/usr/bin:/bin", bin.display());
++    let status = Command::new("/bin/sh")
++        .args(["-c", &script])
++        .env("PATH", path)
++        .stdin(Stdio::from(fs::File::open(&carried).unwrap()))
++        .status()
++        .unwrap();
++    assert!(!status.success());
++    assert!(fs::symlink_metadata(link).unwrap().file_type().is_symlink());
++    assert_eq!(fs::read_link(link).unwrap(), *kept);
++}
+diff --git a/crates/reims-ctl/src/logs/wireless/lines.rs b/crates/reims-ctl/src/logs/wireless/lines.rs
+index 786beee..61706e4 100644
+--- a/crates/reims-ctl/src/logs/wireless/lines.rs
++++ b/crates/reims-ctl/src/logs/wireless/lines.rs
+@@ -422,6 +422,7 @@ mod tests {
+                 &[
+                     "reims-vgpu-awdl-radio/src/bin/reims-vgpu-awdl-radio.rs",
+                     "reims-vgpu-awdl-radio/src/kernel.rs",
++                    "reims-vgpu-awdl-radio/src/manager.rs",
+                     "reims-vgpu-awdl-radio/src/radio.rs",
+                     "reims-vgpu-awdl-radio/src/serve.rs",
+                     "reims-vgpu-awdl-radio/src/trial.rs",
+diff --git a/crates/reims-ctl/src/logs/wireless/lines.txt b/crates/reims-ctl/src/logs/wireless/lines.txt
+index eb58241..dca2fad 100644
+--- a/crates/reims-ctl/src/logs/wireless/lines.txt
++++ b/crates/reims-ctl/src/logs/wireless/lines.txt
+@@ -258,6 +258,19 @@ the Wi-Fi card isn't asked whether it still works: {error}
+ the Wi-Fi card is the host's alone again: {end}
+ a VM's process doesn't read what its link hears
+ a VM's packets longer than {n} bytes stay off its direct link: the kernel leaves its interface at 1500: {error}
++NetworkManager watch: unavailable: {error}
++NetworkManager watch: tracking Wi-Fi device
++NetworkManager watch: bus owner changed
++NetworkManager watch: device state changed {n} -> {n}
++NetworkManager watch: device properties changed
++NetworkManager watch: device added
++NetworkManager watch: device removed
++NetworkManager watch: cancelling active iwlmvm trial
++NetworkManager watch: resyncing after malformed signal
++NetworkManager pre-teardown for iwlmvm: cannot read host interfaces
++NetworkManager pre-teardown for iwlmvm triggered
++holding iwlmvm coexistence until host Wi-Fi settles
++withdrawing iwlmvm direct link until host Wi-Fi settles
+ the Wi-Fi card doesn't take the direct link: {error}
+ the Wi-Fi card doesn't take the direct link to channel {n}: {error}
+ the Wi-Fi card may send at rates that not every card hears: {error}
+diff --git a/crates/reims-vgpu-awdl-radio/src/bin/reims-vgpu-awdl-radio-try.rs b/crates/reims-vgpu-awdl-radio/src/bin/reims-vgpu-awdl-radio-try.rs
+index c8dfc4a..caaaa02 100644
+--- a/crates/reims-vgpu-awdl-radio/src/bin/reims-vgpu-awdl-radio-try.rs
++++ b/crates/reims-vgpu-awdl-radio/src/bin/reims-vgpu-awdl-radio-try.rs
+@@ -2,7 +2,8 @@
+ //! service of its own. The tests' alone.
+ //!
+ //! `talk SOCKET SOCKET` has a guest on each, which send each other every kind of frame, and then
+-//! two whole nodes that elect a master and exchange packets. `hold SOCKET [6|44|moves]` joins, says `held`, and
++//! `hold SOCKET [6|44|149|moves]` joins, says `held`, and says how it ended once it does;
++//! `hop SOCKET` joins with channel 149 + moves, waits for dwell, switches 6 -> 149 -> 6.
+ //! says how it ended once it does; with a channel as a guest that was told of it when it started, and
+ //! with `moves` as one whose process takes a move, which ends it too. `ask SOCKET`
+ //! says which channels the radio may be on, joins and says the answer. `node SOCKET one|two SECONDS` is
+@@ -1724,14 +1725,15 @@ mod unix {
+                 let mut ask = || match args.get(2).map(String::as_str) {
+                     None => guest.join(ONE),
+                     Some("6") => guest.join_on(ONE, Channels::default()),
++                    Some("149") => guest.join_on(ONE, Channels::C149),
+                     Some("moves") => guest.join_on(ONE, Channels::ALL.and_moves()),
+                     Some(_) => guest.join_on(ONE, Channels::C44),
+                 };
+-                // The card may just be asked whether it still works.
++                // The card may just be asked whether it still works, or in teardown cooldown (10 s).
+                 let start = Instant::now();
+                 let mut answer = ask();
+-                while answer == Some(Report::Busy) && start.elapsed() < Duration::from_secs(8) {
+-                    std::thread::sleep(Duration::from_millis(200));
++                while answer == Some(Report::Busy) && start.elapsed() < Duration::from_secs(15) {
++                    std::thread::sleep(Duration::from_millis(250));
+                     answer = ask();
+                 }
+                 println!("TRY held: {answer:?}");
+@@ -1747,6 +1749,43 @@ mod unix {
+                 }
+                 u32::from(!held)
+             }
++            Some("hop") => {
++                let mut guest = Guest::at(&args[1]);
++                let start = Instant::now();
++                let mut answer = guest.join_on(ONE, Channels::C149.and_moves());
++                while answer == Some(Report::Busy) && start.elapsed() < Duration::from_secs(15) {
++                    std::thread::sleep(Duration::from_millis(250));
++                    answer = guest.join_on(ONE, Channels::C149.and_moves());
++                }
++                println!("TRY hop joined: {answer:?}");
++                let mut said = Said { red: 0 };
++                let joined_6 = matches!(answer, Some(Report::Joined(s)) if s.channel == 6);
++                said.is(joined_6, "hop started on channel 6");
++                if joined_6 {
++                    let wait_move = |guest: &mut Guest, target: u8| -> bool {
++                        guest.say(&Order::Plans([target; 16]));
++                        let deadline = Instant::now() + Duration::from_secs(8);
++                        while Instant::now() < deadline {
++                            match guest.hear(Duration::from_millis(250)) {
++                                Ok(Some(Report::Moved(s))) => {
++                                    println!("TRY hop moved: {s:?}");
++                                    return s.channel == target;
++                                }
++                                Ok(Some(Report::Busy | Report::Refused)) | Err(_) => return false,
++                                _ => {}
++                            }
++                        }
++                        false
++                    };
++                    std::thread::sleep(Duration::from_secs(16));
++                    let to_149 = wait_move(&mut guest, 149);
++                    said.is(to_149, "hop moved to channel 149");
++                    std::thread::sleep(Duration::from_secs(16));
++                    let to_6 = wait_move(&mut guest, 6);
++                    said.is(to_6, "hop moved back to channel 6");
++                }
++                said.red
++            }
+             #[cfg(target_os = "linux")]
+             Some("stay") => stay(&args[1], args[2].parse().unwrap()),
+             Some("ask") => {
+@@ -1763,7 +1802,8 @@ mod unix {
+             }
+             _ => {
+                 eprintln!(
+-                    "usage: reims-vgpu-awdl-radio-try talk SOCKET SOCKET | hold SOCKET [6|44|moves] | \
++                    "usage: reims-vgpu-awdl-radio-try talk SOCKET SOCKET | hold SOCKET [6|44|149|moves] | \
++                     hop SOCKET | \
+                      stay SOCKET SECONDS | \
+                      ask SOCKET | node SOCKET one|two SECONDS | \
+                      flood SOCKET SOCKET | as SOCKET ADDRESS | \
+diff --git a/crates/reims-vgpu-awdl-radio/src/host.rs b/crates/reims-vgpu-awdl-radio/src/host.rs
+index 3fd0631..6e70941 100644
+--- a/crates/reims-vgpu-awdl-radio/src/host.rs
++++ b/crates/reims-vgpu-awdl-radio/src/host.rs
+@@ -146,6 +146,11 @@ pub fn carries(name: &str) -> bool {
+     is.is_some_and(|is| !["down", "dormant", "lowerlayerdown", "notpresent"].contains(&&*is))
+ }
+ 
++/// Whether the interface named `name` reports exact operational state `"up"`.
++pub fn operstate_up(name: &str) -> bool {
++    word(&Path::new("/sys/class/net").join(name).join("operstate")).as_deref() == Some("up")
++}
++
+ /// The kernel's release.
+ pub fn release() -> String {
+     word(Path::new("/proc/sys/kernel/osrelease")).unwrap_or_default()
+diff --git a/crates/reims-vgpu-awdl-radio/src/lib.rs b/crates/reims-vgpu-awdl-radio/src/lib.rs
+index b85d824..de874d1 100644
+--- a/crates/reims-vgpu-awdl-radio/src/lib.rs
++++ b/crates/reims-vgpu-awdl-radio/src/lib.rs
+@@ -65,6 +65,8 @@ pub mod host;
+ pub mod joins;
+ #[cfg(target_os = "linux")]
+ pub mod kernel;
++#[cfg(target_os = "linux")]
++pub mod manager;
+ pub mod memory;
+ pub mod near;
+ #[cfg(target_os = "linux")]
+diff --git a/crates/reims-vgpu-awdl-radio/src/manager.rs b/crates/reims-vgpu-awdl-radio/src/manager.rs
+new file mode 100644
+index 0000000..b1f2008
+--- /dev/null
++++ b/crates/reims-vgpu-awdl-radio/src/manager.rs
+@@ -0,0 +1,1899 @@
++//! Pure-Rust NetworkManager system-bus monitor for pre-teardown of AWDL before
++//! host Wi-Fi association, authentication, reconnection, or roaming completes.
++//!
++//! Runs on a dedicated worker thread (`reims-vgpu.nm-watch`) and wakes the main
++//! service loop via a non-blocking `UnixStream` socket pair whenever a device
++//! transitions out of `ACTIVATED (100)`, changes/invalidates `ActiveAccessPoint`,
++//! or when NetworkManager disconnects or changes bus owner.
++
++mod bus;
++
++use std::collections::{BTreeMap, BTreeSet, VecDeque};
++use std::io::{self, ErrorKind, Read, Write};
++use std::os::fd::{AsRawFd, RawFd};
++use std::os::unix::net::UnixStream;
++use std::path::Path;
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::{Arc, Condvar};
++use std::thread;
++use std::time::{Duration, Instant};
++
++use bus::{Arg, BUS, BUS_PATH, CALL, ERROR, Head, Incoming, Message, RETURN, SIGNAL, Value};
++
++use crate::serve::now;
++
++/// System bus socket path.
++const SYSTEM_BUS: &str = "/run/dbus/system_bus_socket";
++/// NetworkManager D-Bus identifiers.
++const NM_SERVICE: &str = "org.freedesktop.NetworkManager";
++const NM_PATH: &str = "/org/freedesktop/NetworkManager";
++const NM_IFACE: &str = "org.freedesktop.NetworkManager";
++const NM_DEVICE: &str = "org.freedesktop.NetworkManager.Device";
++const NM_WIRELESS: &str = "org.freedesktop.NetworkManager.Device.Wireless";
++const DBUS_PROPS: &str = "org.freedesktop.DBus.Properties";
++
++/// `NMDeviceType` for Wi-Fi (`NM_DEVICE_TYPE_WIFI`).
++const DEVICE_TYPE_WIFI: u32 = 2;
++/// `NMDeviceState` for unknown/unverified (`NM_DEVICE_STATE_UNKNOWN`).
++const STATE_UNKNOWN: u32 = 0;
++/// `NMDeviceState` for a fully activated connection (`NM_DEVICE_STATE_ACTIVATED`).
++const STATE_ACTIVATED: u32 = 100;
++
++/// Minimum continuous stability window after reaching `ACTIVATED (100)` with a
++/// valid `ActiveAccessPoint` before `iwlmvm` coexistence may start or resume.
++pub const SETTLE: Duration = Duration::from_secs(5);
++
++/// Per-call absolute deadline while setting up or refreshing properties on the bus.
++const CALL_TIMEOUT: Duration = Duration::from_secs(2);
++/// Idle read timeout in the signal loop so shutdown is observed promptly.
++const POLL_TIMEOUT: Duration = Duration::from_millis(200);
++/// Maximum time `Manager::start` waits for the initial snapshot.
++const INITIAL_WAIT: Duration = Duration::from_millis(500);
++/// Reconnect backoff schedule in milliseconds.
++const BACKOFF_MS: [u64; 6] = [250, 500, 1000, 2000, 5000, 30_000];
++/// Maximum queued out-of-band signals retained while awaiting a method reply.
++const MAX_DEFERRED: usize = 256;
++
++const MATCH_RULES: [&str; 6] = [
++    "type='signal',sender='org.freedesktop.NetworkManager',interface='org.freedesktop.NetworkManager.Device',member='StateChanged',path_namespace='/org/freedesktop/NetworkManager/Devices'",
++    "type='signal',sender='org.freedesktop.NetworkManager',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path_namespace='/org/freedesktop/NetworkManager/Devices',arg0='org.freedesktop.NetworkManager.Device.Wireless'",
++    "type='signal',sender='org.freedesktop.NetworkManager',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path_namespace='/org/freedesktop/NetworkManager/Devices',arg0='org.freedesktop.NetworkManager.Device'",
++    "type='signal',sender='org.freedesktop.NetworkManager',interface='org.freedesktop.NetworkManager',member='DeviceAdded'",
++    "type='signal',sender='org.freedesktop.NetworkManager',interface='org.freedesktop.NetworkManager',member='DeviceRemoved'",
++    "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.freedesktop.NetworkManager'",
++];
++
++fn valid_ap(ap: Option<&str>) -> bool {
++    ap.is_some_and(|p| !p.is_empty() && p != "/")
++}
++
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++struct PropRefresh {
++    wake: bool,
++    state: bool,
++    iface: bool,
++    ap: bool,
++    malformed: bool,
++}
++
++/// Tracked state of one NetworkManager Wi-Fi device.
++#[derive(Clone, Debug, PartialEq, Eq)]
++struct DeviceState {
++    iface: String,
++    state: u32,
++    active_ap: Option<String>,
++    stable_since: Option<Instant>,
++    teardown_latched: bool,
++}
++
++impl DeviceState {
++    fn new(iface: String, state: u32, active_ap: Option<String>, at: Instant) -> DeviceState {
++        let stable_since =
++            (state == STATE_ACTIVATED && !iface.is_empty() && valid_ap(active_ap.as_deref()))
++                .then_some(at);
++        DeviceState {
++            iface,
++            state,
++            active_ap,
++            stable_since,
++            teardown_latched: false,
++        }
++    }
++
++    fn latch(&mut self) {
++        self.teardown_latched = true;
++        self.stable_since = None;
++    }
++
++    fn eligible_now(&self) -> bool {
++        self.state == STATE_ACTIVATED
++            && !self.iface.is_empty()
++            && valid_ap(self.active_ap.as_deref())
++    }
++
++    fn is_held(&self, at: Instant) -> bool {
++        if !self.eligible_now() {
++            return true;
++        }
++        match self.stable_since {
++            Some(since) => at.saturating_duration_since(since) < SETTLE,
++            None => true,
++        }
++    }
++}
++
++/// Pure, unit-testable state machine driven by D-Bus snapshots and signals.
++#[derive(Debug, Default)]
++struct WatchState {
++    generation: u64,
++    connected: bool,
++    initialized: bool,
++    global_teardown: bool,
++    removed_teardowns: BTreeSet<String>,
++    pending_added: Option<String>,
++    owner: Option<String>,
++    devices: BTreeMap<String, DeviceState>,
++}
++
++impl WatchState {
++    fn bump(&mut self) {
++        self.generation = self.generation.wrapping_add(1);
++    }
++
++    fn set_disconnected(&mut self) {
++        self.bump();
++        self.connected = false;
++        self.initialized = true;
++        self.owner = None;
++        self.global_teardown = true;
++        for dev in self.devices.values_mut() {
++            dev.latch();
++        }
++    }
++
++    fn begin_snapshot(&mut self, owner: String, devices: BTreeMap<String, DeviceState>) {
++        self.bump();
++        let prev_latched: BTreeMap<String, bool> = self
++            .devices
++            .values()
++            .map(|d| (d.iface.clone(), d.teardown_latched))
++            .collect();
++        self.owner = Some(owner);
++        self.connected = true;
++        self.initialized = true;
++        self.devices = devices;
++        for dev in self.devices.values_mut() {
++            if prev_latched.get(&dev.iface).copied().unwrap_or(false) {
++                dev.teardown_latched = true;
++            }
++        }
++    }
++
++    fn upsert_device(
++        &mut self,
++        path: String,
++        iface: String,
++        state: u32,
++        active_ap: Option<String>,
++        at: Instant,
++    ) -> bool {
++        self.bump();
++        let mut wake = false;
++        if let Some(prev) = self.devices.get_mut(&path) {
++            let ap_changed = prev.active_ap != active_ap;
++            let state_changed = prev.state != state;
++            let iface_changed = prev.iface != iface;
++            prev.iface = iface;
++            prev.state = state;
++            prev.active_ap = active_ap;
++            if !prev.eligible_now() {
++                prev.latch();
++                wake = true;
++            } else if state_changed || ap_changed || iface_changed {
++                prev.latch();
++                prev.stable_since = Some(at);
++                wake = true;
++            } else if prev.stable_since.is_none() {
++                prev.stable_since = Some(at);
++            }
++        } else {
++            let dev = DeviceState::new(iface, state, active_ap, at);
++            wake = dev.state != STATE_ACTIVATED;
++            self.devices.insert(path, dev);
++        }
++        wake
++    }
++
++    fn apply_state_changed(
++        &mut self,
++        path: &str,
++        new_state: u32,
++        old_state: u32,
++        at: Instant,
++    ) -> bool {
++        let Some(dev) = self.devices.get_mut(path) else {
++            if self.pending_added.as_deref() == Some(path) {
++                self.bump();
++            }
++            return false;
++        };
++        let prev = dev.state;
++        dev.state = new_state;
++        if new_state != STATE_ACTIVATED {
++            dev.latch();
++            self.bump();
++            return true;
++        }
++        if old_state != STATE_ACTIVATED || prev != STATE_ACTIVATED {
++            dev.teardown_latched = true;
++            dev.stable_since = dev.eligible_now().then_some(at);
++            self.bump();
++            return true;
++        }
++        if dev.stable_since.is_none() && dev.eligible_now() {
++            dev.stable_since = Some(at);
++        }
++        false
++    }
++
++    fn apply_properties_changed(
++        &mut self,
++        path: &str,
++        iface_name: &str,
++        changed: &Value,
++        invalidated: &Value,
++        at: Instant,
++    ) -> PropRefresh {
++        let Some(dev) = self.devices.get_mut(path) else {
++            if self.pending_added.as_deref() == Some(path) {
++                self.bump();
++            }
++            return PropRefresh::default();
++        };
++        let mut out = PropRefresh::default();
++        let Some(entries) = changed.map_entries() else {
++            out.malformed = true;
++            return out;
++        };
++        if iface_name == NM_DEVICE {
++            for (k_val, v_val) in entries {
++                let Some(k) = k_val.string() else {
++                    out.malformed = true;
++                    continue;
++                };
++                if k == "State" {
++                    let Some(new_state) = v_val.variant().and_then(Value::u32) else {
++                        out.malformed = true;
++                        continue;
++                    };
++                    let prev = dev.state;
++                    dev.state = new_state;
++                    if new_state != STATE_ACTIVATED {
++                        dev.latch();
++                        out.wake = true;
++                    } else if prev != STATE_ACTIVATED {
++                        dev.teardown_latched = true;
++                        dev.stable_since = dev.eligible_now().then_some(at);
++                        out.wake = true;
++                    }
++                } else if k == "Interface" {
++                    let Some(name) = v_val.variant().and_then(Value::string) else {
++                        out.malformed = true;
++                        continue;
++                    };
++                    if name != dev.iface {
++                        dev.iface = name.to_owned();
++                        dev.latch();
++                        if dev.eligible_now() {
++                            dev.stable_since = Some(at);
++                        }
++                        out.wake = true;
++                    }
++                }
++            }
++            for item in invalidated.list() {
++                let Some(name) = item.string() else {
++                    out.malformed = true;
++                    continue;
++                };
++                if name == "State" {
++                    dev.state = STATE_UNKNOWN;
++                    dev.latch();
++                    out.wake = true;
++                    out.state = true;
++                } else if name == "Interface" {
++                    dev.iface.clear();
++                    dev.latch();
++                    out.wake = true;
++                    out.iface = true;
++                }
++            }
++        } else if iface_name == NM_WIRELESS {
++            for (k_val, v_val) in entries {
++                let Some(k) = k_val.string() else {
++                    out.malformed = true;
++                    continue;
++                };
++                if k == "ActiveAccessPoint" {
++                    let Some(ap) = v_val.variant().and_then(Value::object_path) else {
++                        out.malformed = true;
++                        continue;
++                    };
++                    let next_ap = Some(ap.to_owned());
++                    if next_ap != dev.active_ap {
++                        dev.active_ap = next_ap;
++                        dev.latch();
++                        if dev.eligible_now() {
++                            dev.stable_since = Some(at);
++                        }
++                        out.wake = true;
++                    }
++                }
++            }
++            for item in invalidated.list() {
++                let Some(name) = item.string() else {
++                    out.malformed = true;
++                    continue;
++                };
++                if name == "ActiveAccessPoint" {
++                    dev.active_ap = None;
++                    dev.latch();
++                    out.wake = true;
++                    out.ap = true;
++                }
++            }
++        }
++        if out.wake || out.state || out.iface || out.ap {
++            self.bump();
++        }
++        out
++    }
++
++    fn remove_device(&mut self, path: &str) -> bool {
++        if let Some(dev) = self.devices.remove(path) {
++            self.bump();
++            if !dev.iface.is_empty() {
++                self.removed_teardowns.insert(dev.iface);
++            } else {
++                self.global_teardown = true;
++            }
++            return true;
++        }
++        if self.pending_added.as_deref() == Some(path) {
++            self.bump();
++        }
++        false
++    }
++
++    fn take_teardown(&mut self, iface: &str) -> bool {
++        let mut hit = self.removed_teardowns.remove(iface);
++        if self.global_teardown {
++            self.global_teardown = false;
++            hit = true;
++        }
++        for dev in self.devices.values_mut() {
++            if dev.iface == iface && dev.teardown_latched {
++                dev.teardown_latched = false;
++                hit = true;
++            }
++        }
++        hit
++    }
++
++    fn holds(&self, iface: &str, at: Instant) -> bool {
++        if !self.connected {
++            return true;
++        }
++        let mut matched = false;
++        for dev in self.devices.values() {
++            if dev.iface == iface {
++                matched = true;
++                if dev.is_held(at) {
++                    return true;
++                }
++            }
++        }
++        !matched
++    }
++
++    fn summary(&self, iface: &str) -> String {
++        if !self.connected {
++            return "NetworkManager D-Bus disconnected".into();
++        }
++        let Some(dev) = self.devices.values().find(|d| d.iface == iface) else {
++            return format!("{iface} not tracked by NetworkManager");
++        };
++        format!(
++            "{iface} state={} ap_valid={}",
++            dev.state,
++            valid_ap(dev.active_ap.as_deref())
++        )
++    }
++}
++
++fn is_valid_name_owner_signal(msg: &Message) -> bool {
++    msg.head.sender.as_deref() == Some(BUS)
++        && msg.head.path.as_deref() == Some(BUS_PATH)
++        && msg.head.interface.as_deref() == Some(BUS)
++        && msg.head.member.as_deref() == Some("NameOwnerChanged")
++}
++
++struct Shared {
++    #[allow(
++        clippy::disallowed_types,
++        reason = "awdl-radio has no parking_lot dependency; short state lock never held across I/O"
++    )]
++    state: std::sync::Mutex<WatchState>,
++    ready: Condvar,
++    stop: AtomicBool,
++}
++
++/// Handle to the background NetworkManager D-Bus monitor.
++pub struct Manager {
++    shared: Arc<Shared>,
++    wake_rx: UnixStream,
++    _thread: Option<thread::JoinHandle<()>>,
++}
++
++impl Manager {
++    /// Starts the NetworkManager monitor thread and briefly waits for its initial snapshot.
++    pub fn start() -> io::Result<Manager> {
++        let (wake_rx, wake_tx) = UnixStream::pair()?;
++        wake_rx.set_nonblocking(true)?;
++        wake_tx.set_nonblocking(true)?;
++        let shared = Arc::new(Shared {
++            #[allow(
++                clippy::disallowed_types,
++                reason = "awdl-radio has no parking_lot dependency; short state lock never held across I/O"
++            )]
++            state: std::sync::Mutex::new(WatchState::default()),
++            ready: Condvar::new(),
++            stop: AtomicBool::new(false),
++        });
++        let worker_shared = Arc::clone(&shared);
++        #[allow(
++            clippy::disallowed_types,
++            reason = "it calls no driver of a graphics card's"
++        )]
++        let handle = thread::Builder::new()
++            .name("reims-vgpu.nm-watch".into())
++            .spawn(move || run_worker(worker_shared, wake_tx))?;
++        if let Ok(guard) = shared.state.lock() {
++            let _ = shared.ready.wait_timeout_while(guard, INITIAL_WAIT, |s| {
++                !s.initialized && !shared.stop.load(Ordering::Acquire)
++            });
++        }
++        Ok(Manager {
++            shared,
++            wake_rx,
++            _thread: Some(handle),
++        })
++    }
++
++    /// Wakeup descriptor for `poll(2)`.
++    pub fn fd(&self) -> RawFd {
++        self.wake_rx.as_raw_fd()
++    }
++
++    /// Drains pending wakeup bytes.
++    pub fn drain_wakeup(&self) {
++        let mut buf = [0_u8; 64];
++        loop {
++            match (&self.wake_rx).read(&mut buf) {
++                Ok(0) => break,
++                Ok(_) => continue,
++                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
++                Err(_) => break,
++            }
++        }
++    }
++
++    /// Consumes and returns whether a teardown event was latched for `iface`.
++    pub fn take_teardown(&self, iface: &str) -> bool {
++        self.shared
++            .state
++            .lock()
++            .ok()
++            .is_some_and(|mut s| s.take_teardown(iface))
++    }
++
++    /// Returns whether a monitor-wide teardown (bus disconnect / owner loss) is latched.
++    pub fn global_teardown(&self) -> bool {
++        self.shared
++            .state
++            .lock()
++            .ok()
++            .is_some_and(|s| s.global_teardown)
++    }
++
++    /// Returns `true` when `iface` must not share the radio (fail-closed if disconnected/untracked).
++    pub fn holds(&self, iface: &str, at: Instant) -> bool {
++        self.shared
++            .state
++            .lock()
++            .ok()
++            .is_none_or(|s| s.holds(iface, at))
++    }
++
++    /// Whether the D-Bus monitor currently holds an active NetworkManager snapshot.
++    pub fn is_connected(&self) -> bool {
++        self.shared
++            .state
++            .lock()
++            .ok()
++            .is_some_and(|s| s.connected)
++    }
++
++    /// Short diagnostic description for logging (no SSIDs or paths).
++    pub fn summary(&self, iface: &str) -> String {
++        self.shared
++            .state
++            .lock()
++            .ok()
++            .map_or_else(|| "lock unavailable".into(), |s| s.summary(iface))
++    }
++}
++
++impl Drop for Manager {
++    fn drop(&mut self) {
++        self.shared.stop.store(true, Ordering::Release);
++    }
++}
++
++fn wake(mut tx: &UnixStream) {
++    let _ = tx.write(&[1]);
++}
++
++enum ReadDevice {
++    Wifi(DeviceState),
++    Other,
++    Failed,
++}
++
++fn finish_added_device(
++    shared: &Arc<Shared>,
++    wake_tx: &UnixStream,
++    path: String,
++    read: ReadDevice,
++    gen_before: Option<u64>,
++) -> io::Result<()> {
++    let added_at = now();
++    match read {
++        ReadDevice::Wifi(dev) => {
++            log::info!("NetworkManager watch: device added");
++            let mut changed = false;
++            if let Ok(mut s) = shared.state.lock() {
++                s.pending_added = None;
++                if gen_before.is_some_and(|g| s.generation != g) {
++                    s.set_disconnected();
++                    wake(wake_tx);
++                    return Err(io::Error::other("state changed during device read"));
++                }
++                changed =
++                    s.upsert_device(path, dev.iface, dev.state, dev.active_ap, added_at);
++            }
++            if changed {
++                wake(wake_tx);
++            }
++            Ok(())
++        }
++        ReadDevice::Other => {
++            if let Ok(mut s) = shared.state.lock() {
++                s.pending_added = None;
++            }
++            Ok(())
++        }
++        ReadDevice::Failed => {
++            if let Ok(mut s) = shared.state.lock() {
++                s.pending_added = None;
++            }
++            Err(io::Error::other("failed to read added device"))
++        }
++    }
++}
++
++struct LiveContext {
++    owner: String,
++    shared: Arc<Shared>,
++    wake_tx: UnixStream,
++}
++
++enum Deferred {
++    Raw(Message),
++    Props { path: String, refresh: PropRefresh },
++    Added { path: String },
++}
++
++fn fail_and_resync(
++    shared: &Arc<Shared>,
++    wake_tx: &UnixStream,
++    reason: &str,
++) -> io::Result<Option<Deferred>> {
++    log::warn!("NetworkManager watch: resyncing after malformed signal");
++    if let Ok(mut s) = shared.state.lock() {
++        s.set_disconnected();
++    }
++    wake(wake_tx);
++    Err(io::Error::other(reason.to_owned()))
++}
++
++fn handle_signal_immediate(
++    msg: &Message,
++    current_owner: &str,
++    shared: &Arc<Shared>,
++    wake_tx: &UnixStream,
++) -> io::Result<Option<Deferred>> {
++    if msg.kind != SIGNAL {
++        return Ok(None);
++    }
++    let member = msg.head.member.as_deref().unwrap_or_default();
++    let iface = msg.head.interface.as_deref().unwrap_or_default();
++    let sender = msg.head.sender.as_deref().unwrap_or_default();
++
++    if is_valid_name_owner_signal(msg) {
++        if msg.signature != "sss" {
++            return fail_and_resync(shared, wake_tx, "invalid NameOwnerChanged signature");
++        }
++        let Some(args) = msg.args() else {
++            return fail_and_resync(shared, wake_tx, "malformed NameOwnerChanged");
++        };
++        let Some(name) = args.first().and_then(Value::string) else {
++            return fail_and_resync(shared, wake_tx, "missing NameOwnerChanged name");
++        };
++        let Some(new_owner) = args.get(2).and_then(Value::string) else {
++            return fail_and_resync(shared, wake_tx, "missing NameOwnerChanged owner");
++        };
++        if name == NM_SERVICE && new_owner != current_owner {
++            log::warn!("NetworkManager watch: bus owner changed");
++            if let Ok(mut s) = shared.state.lock() {
++                s.set_disconnected();
++            }
++            wake(wake_tx);
++            return Err(io::Error::other("NetworkManager bus owner changed"));
++        }
++        return Ok(None);
++    }
++
++    if sender != current_owner {
++        return Ok(None);
++    }
++
++    let at = now();
++    if iface == NM_DEVICE && member == "StateChanged" {
++        if msg.signature != "uuu" {
++            return fail_and_resync(shared, wake_tx, "invalid StateChanged signature");
++        }
++        let Some(path) = msg.head.path.as_deref() else {
++            return fail_and_resync(shared, wake_tx, "missing StateChanged path");
++        };
++        let Some(args) = msg.args() else {
++            return fail_and_resync(shared, wake_tx, "malformed StateChanged args");
++        };
++        let (Some(new_state), Some(old_state)) = (
++            args.first().and_then(Value::u32),
++            args.get(1).and_then(Value::u32),
++        ) else {
++            return fail_and_resync(shared, wake_tx, "invalid StateChanged types");
++        };
++        let should_wake = shared
++            .state
++            .lock()
++            .ok()
++            .is_some_and(|mut s| s.apply_state_changed(path, new_state, old_state, at));
++        if should_wake {
++            log::info!("NetworkManager watch: device state changed {old_state} -> {new_state}");
++            wake(wake_tx);
++        }
++        Ok(None)
++    } else if iface == DBUS_PROPS && member == "PropertiesChanged" {
++        if msg.signature != "sa{sv}as" {
++            return fail_and_resync(shared, wake_tx, "invalid PropertiesChanged signature");
++        }
++        let Some(path) = msg.head.path.as_deref() else {
++            return fail_and_resync(shared, wake_tx, "missing PropertiesChanged path");
++        };
++        let Some(args) = msg.args() else {
++            return fail_and_resync(shared, wake_tx, "malformed PropertiesChanged args");
++        };
++        let (Some(prop_iface), Some(changed), Some(invalidated)) = (
++            args.first().and_then(Value::string),
++            args.get(1),
++            args.get(2),
++        ) else {
++            return fail_and_resync(shared, wake_tx, "invalid PropertiesChanged types");
++        };
++        if !matches!(changed, Value::Map(_)) || !matches!(invalidated, Value::List(_)) {
++            return fail_and_resync(shared, wake_tx, "invalid PropertiesChanged containers");
++        }
++        let refresh = shared
++            .state
++            .lock()
++            .ok()
++            .map_or_else(PropRefresh::default, |mut s| {
++                s.apply_properties_changed(path, prop_iface, changed, invalidated, at)
++            });
++        if refresh.malformed {
++            return fail_and_resync(shared, wake_tx, "invalid property value type");
++        }
++        if refresh.wake {
++            log::info!("NetworkManager watch: device properties changed");
++            wake(wake_tx);
++        }
++        if refresh.state || refresh.iface || refresh.ap {
++            Ok(Some(Deferred::Props {
++                path: path.to_owned(),
++                refresh,
++            }))
++        } else {
++            Ok(None)
++        }
++    } else if iface == NM_IFACE && member == "DeviceAdded" {
++        if msg.signature != "o" {
++            return fail_and_resync(shared, wake_tx, "invalid DeviceAdded signature");
++        }
++        let Some(args) = msg.args() else {
++            return fail_and_resync(shared, wake_tx, "malformed DeviceAdded args");
++        };
++        let Some(path) = args.first().and_then(Value::object_path) else {
++            return fail_and_resync(shared, wake_tx, "invalid DeviceAdded path");
++        };
++        Ok(Some(Deferred::Added {
++            path: path.to_owned(),
++        }))
++    } else if iface == NM_IFACE && member == "DeviceRemoved" {
++        if msg.signature != "o" {
++            return fail_and_resync(shared, wake_tx, "invalid DeviceRemoved signature");
++        }
++        let Some(args) = msg.args() else {
++            return fail_and_resync(shared, wake_tx, "malformed DeviceRemoved args");
++        };
++        let Some(path) = args.first().and_then(Value::object_path) else {
++            return fail_and_resync(shared, wake_tx, "invalid DeviceRemoved path");
++        };
++        let should_wake = shared
++            .state
++            .lock()
++            .ok()
++            .is_some_and(|mut s| s.remove_device(path));
++        if should_wake {
++            log::info!("NetworkManager watch: device removed");
++            wake(wake_tx);
++        }
++        Ok(None)
++    } else {
++        Ok(None)
++    }
++}
++
++struct Client {
++    tx: UnixStream,
++    rx: Incoming,
++    serial: u32,
++    deferred: VecDeque<Deferred>,
++    live: Option<LiveContext>,
++}
++
++impl Client {
++    fn open(path: &Path) -> io::Result<Client> {
++        let (tx, rx) = bus::open(path, CALL_TIMEOUT)?;
++        Ok(Client {
++            tx,
++            rx,
++            serial: 0,
++            deferred: VecDeque::new(),
++            live: None,
++        })
++    }
++
++    fn attach_live(&mut self, owner: String, shared: Arc<Shared>, wake_tx: UnixStream) {
++        self.live = Some(LiveContext {
++            owner,
++            shared,
++            wake_tx,
++        });
++    }
++
++    fn call(&mut self, head: &Head, args: &[Arg<'_>]) -> io::Result<Message> {
++        self.serial = self.serial.saturating_add(1);
++        let id = self.serial;
++        let bytes = bus::write(CALL, id, head, args).ok_or(ErrorKind::InvalidInput)?;
++        let deadline = now().checked_add(CALL_TIMEOUT).unwrap_or_else(now);
++        self.tx.set_write_timeout(Some(CALL_TIMEOUT))?;
++        self.tx.write_all(&bytes)?;
++        loop {
++            let remaining = deadline.saturating_duration_since(now());
++            if remaining.is_zero() {
++                return Err(ErrorKind::TimedOut.into());
++            }
++            self.rx.set_read_timeout(Some(remaining))?;
++            let msg = self.rx.next()?;
++            if msg.head.reply == Some(id) && (msg.kind == RETURN || msg.kind == ERROR) {
++                return Ok(msg);
++            }
++            if msg.kind == SIGNAL {
++                let queued = match &self.live {
++                    Some(live) => {
++                        handle_signal_immediate(&msg, &live.owner, &live.shared, &live.wake_tx)?
++                    }
++                    None => Some(Deferred::Raw(msg)),
++                };
++                if let Some(item) = queued {
++                    if self.deferred.len() >= MAX_DEFERRED {
++                        return Err(io::Error::other("deferred D-Bus signal queue overflow"));
++                    }
++                    self.deferred.push_back(item);
++                }
++            }
++        }
++    }
++
++    fn next_item(&mut self) -> io::Result<Option<Deferred>> {
++        if let Some(item) = self.deferred.pop_front() {
++            return Ok(Some(item));
++        }
++        Ok(self
++            .rx
++            .next_idle(POLL_TIMEOUT, CALL_TIMEOUT)?
++            .map(Deferred::Raw))
++    }
++
++    fn hello(&mut self) -> io::Result<()> {
++        let head = Head {
++            path: Some(BUS_PATH.into()),
++            interface: Some(BUS.into()),
++            member: Some("Hello".into()),
++            destination: Some(BUS.into()),
++            ..Head::default()
++        };
++        let reply = self.call(&head, &[])?;
++        if reply.kind == ERROR {
++            return Err(io::Error::other("Hello failed"));
++        }
++        Ok(())
++    }
++
++    fn add_match(&mut self, rule: &str) -> io::Result<()> {
++        let head = Head {
++            path: Some(BUS_PATH.into()),
++            interface: Some(BUS.into()),
++            member: Some("AddMatch".into()),
++            destination: Some(BUS.into()),
++            ..Head::default()
++        };
++        let reply = self.call(&head, &[Arg::Text(rule)])?;
++        if reply.kind == ERROR {
++            return Err(io::Error::other("AddMatch failed"));
++        }
++        Ok(())
++    }
++
++    fn get_owner(&mut self, name: &str) -> io::Result<String> {
++        let head = Head {
++            path: Some(BUS_PATH.into()),
++            interface: Some(BUS.into()),
++            member: Some("GetNameOwner".into()),
++            destination: Some(BUS.into()),
++            ..Head::default()
++        };
++        let reply = self.call(&head, &[Arg::Text(name)])?;
++        if reply.kind == ERROR {
++            return Err(io::Error::other("GetNameOwner failed"));
++        }
++        if reply.signature != "s" {
++            return Err(ErrorKind::InvalidData.into());
++        }
++        let args = reply.args().ok_or(ErrorKind::InvalidData)?;
++        args.first()
++            .and_then(Value::string)
++            .map(str::to_owned)
++            .ok_or_else(|| ErrorKind::InvalidData.into())
++    }
++
++    fn get_devices(&mut self) -> io::Result<Vec<String>> {
++        let head = Head {
++            path: Some(NM_PATH.into()),
++            interface: Some(NM_IFACE.into()),
++            member: Some("GetDevices".into()),
++            destination: Some(NM_SERVICE.into()),
++            ..Head::default()
++        };
++        let reply = self.call(&head, &[])?;
++        if reply.kind == ERROR {
++            return Err(io::Error::other("GetDevices failed"));
++        }
++        if reply.signature != "ao" {
++            return Err(ErrorKind::InvalidData.into());
++        }
++        let args = reply.args().ok_or(ErrorKind::InvalidData)?;
++        let list = args.first().map(Value::list).ok_or(ErrorKind::InvalidData)?;
++        list.iter()
++            .map(|v| v.object_path().map(str::to_owned).ok_or_else(|| ErrorKind::InvalidData.into()))
++            .collect()
++    }
++
++    fn get_prop(&mut self, path: &str, iface: &str, prop: &str) -> io::Result<Value> {
++        let head = Head {
++            path: Some(path.into()),
++            interface: Some(DBUS_PROPS.into()),
++            member: Some("Get".into()),
++            destination: Some(NM_SERVICE.into()),
++            ..Head::default()
++        };
++        let reply = self.call(&head, &[Arg::Text(iface), Arg::Text(prop)])?;
++        if reply.kind == ERROR {
++            return Err(io::Error::other("Properties.Get failed"));
++        }
++        if reply.signature != "v" {
++            return Err(ErrorKind::InvalidData.into());
++        }
++        let args = reply.args().ok_or(ErrorKind::InvalidData)?;
++        args.into_iter()
++            .next()
++            .and_then(Value::into_variant)
++            .ok_or_else(|| ErrorKind::InvalidData.into())
++    }
++
++    fn read_wifi_device(&mut self, path: &str) -> ReadDevice {
++        let Ok(dtype_val) = self.get_prop(path, NM_DEVICE, "DeviceType") else {
++            return ReadDevice::Failed;
++        };
++        let Some(dtype) = dtype_val.u32() else {
++            return ReadDevice::Failed;
++        };
++        if dtype != DEVICE_TYPE_WIFI {
++            return ReadDevice::Other;
++        }
++        let Some(iface) = self
++            .get_prop(path, NM_DEVICE, "Interface")
++            .ok()
++            .and_then(|v| v.string().map(str::to_owned))
++        else {
++            return ReadDevice::Failed;
++        };
++        let Some(state) = self
++            .get_prop(path, NM_DEVICE, "State")
++            .ok()
++            .and_then(|v| v.u32())
++        else {
++            return ReadDevice::Failed;
++        };
++        let Some(ap) = self
++            .get_prop(path, NM_WIRELESS, "ActiveAccessPoint")
++            .ok()
++            .and_then(|v| v.object_path().map(str::to_owned))
++        else {
++            return ReadDevice::Failed;
++        };
++        ReadDevice::Wifi(DeviceState::new(iface, state, Some(ap), now()))
++    }
++}
++
++fn run_worker(shared: Arc<Shared>, wake_tx: UnixStream) {
++    let mut backoff_idx: usize = 0;
++    let mut warned = false;
++    while !shared.stop.load(Ordering::Acquire) {
++        if let Err(e) = watch_once(&shared, &wake_tx, &mut warned, &mut backoff_idx) {
++            if !warned {
++                log::warn!("NetworkManager watch: unavailable: {e}");
++                warned = true;
++            }
++            if let Ok(mut s) = shared.state.lock() {
++                s.set_disconnected();
++            }
++            shared.ready.notify_all();
++            wake(&wake_tx);
++        }
++        let delay_ms = BACKOFF_MS.get(backoff_idx).copied().unwrap_or(30_000);
++        backoff_idx = backoff_idx
++            .saturating_add(1)
++            .min(BACKOFF_MS.len().saturating_sub(1));
++        let deadline = now().checked_add(Duration::from_millis(delay_ms));
++        while !shared.stop.load(Ordering::Acquire) {
++            if deadline.is_some_and(|d| now() >= d) {
++                break;
++            }
++            thread::sleep(Duration::from_millis(50));
++        }
++    }
++}
++
++fn watch_once(
++    shared: &Arc<Shared>,
++    wake_tx: &UnixStream,
++    warned: &mut bool,
++    backoff_idx: &mut usize,
++) -> io::Result<()> {
++    let mut client = Client::open(Path::new(SYSTEM_BUS))?;
++    client.hello()?;
++    for rule in MATCH_RULES {
++        client.add_match(rule)?;
++    }
++    let owner = client.get_owner(NM_SERVICE)?;
++    let paths = client.get_devices()?;
++    let mut raw_devices = BTreeMap::new();
++    for path in paths {
++        match client.read_wifi_device(&path) {
++            ReadDevice::Wifi(dev) => {
++                log::info!("NetworkManager watch: tracking Wi-Fi device");
++                raw_devices.insert(path, dev);
++            }
++            ReadDevice::Other => {}
++            ReadDevice::Failed => {
++                return Err(io::Error::other("failed to read NetworkManager device"));
++            }
++        }
++    }
++    // Stamp stability after all reads finish so slow setup calls never eat into SETTLE.
++    let published_at = now();
++    for dev in raw_devices.values_mut() {
++        dev.stable_since = dev.eligible_now().then_some(published_at);
++    }
++    if let Ok(mut s) = shared.state.lock() {
++        s.begin_snapshot(owner.clone(), raw_devices);
++    }
++    shared.ready.notify_all();
++    wake(wake_tx);
++    *warned = false;
++    *backoff_idx = 0;
++
++    let current_owner = owner;
++    client.attach_live(current_owner.clone(), Arc::clone(shared), wake_tx.try_clone()?);
++    while !shared.stop.load(Ordering::Acquire) {
++        let Some(item) = client.next_item()? else {
++            continue;
++        };
++        let work = match item {
++            Deferred::Raw(msg) => {
++                handle_signal_immediate(&msg, &current_owner, shared, wake_tx)?
++            }
++            other => Some(other),
++        };
++        let Some(work) = work else { continue };
++        match work {
++            Deferred::Raw(_) => {}
++            Deferred::Props { path, refresh } => {
++                let gen_before = shared.state.lock().ok().map(|s| s.generation);
++                let state = if refresh.state {
++                    Some(
++                        client
++                            .get_prop(&path, NM_DEVICE, "State")?
++                            .u32()
++                            .ok_or(ErrorKind::InvalidData)?,
++                    )
++                } else {
++                    None
++                };
++                let dev_iface = if refresh.iface {
++                    Some(
++                        client
++                            .get_prop(&path, NM_DEVICE, "Interface")?
++                            .string()
++                            .ok_or(ErrorKind::InvalidData)?
++                            .to_owned(),
++                    )
++                } else {
++                    None
++                };
++                let ap = if refresh.ap {
++                    Some(Some(
++                        client
++                            .get_prop(&path, NM_WIRELESS, "ActiveAccessPoint")?
++                            .object_path()
++                            .ok_or(ErrorKind::InvalidData)?
++                            .to_owned(),
++                    ))
++                } else {
++                    None
++                };
++                let refreshed_at = now();
++                if let Ok(mut s) = shared.state.lock() {
++                    if gen_before.is_some_and(|g| s.generation != g) {
++                        s.set_disconnected();
++                        wake(wake_tx);
++                        return Err(io::Error::other("state changed during property refresh"));
++                    }
++                    if let Some(dev) = s.devices.get_mut(&path) {
++                        if let Some(st) = state {
++                            dev.state = st;
++                        }
++                        if let Some(name) = dev_iface {
++                            dev.iface = name;
++                        }
++                        if let Some(ap_val) = ap {
++                            dev.active_ap = ap_val;
++                        }
++                        if dev.eligible_now() {
++                            dev.stable_since = Some(refreshed_at);
++                        } else {
++                            dev.latch();
++                        }
++                        s.bump();
++                    }
++                }
++            }
++            Deferred::Added { path } => {
++                let gen_before = shared.state.lock().ok().map(|mut s| {
++                    s.pending_added = Some(path.clone());
++                    s.generation
++                });
++                let read = client.read_wifi_device(&path);
++                finish_added_device(shared, wake_tx, path, read, gen_before)?;
++            }
++        }
++    }
++    Ok(())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn ap(n: u32) -> Option<String> {
++        Some(format!("/org/freedesktop/NetworkManager/AccessPoint/{n}"))
++    }
++
++    #[test]
++    fn latched_teardown_survives_coalesced_reconnect_sequence() {
++        let t0 = now();
++        let mut s = WatchState::default();
++        let mut devs = BTreeMap::new();
++        devs.insert(
++            "/d/4".into(),
++            DeviceState::new("wlp4s0".into(), 100, ap(1), t0),
++        );
++        s.begin_snapshot(":1.10".into(), devs);
++        assert!(s.holds("wlp4s0", t0 + Duration::from_secs(4)));
++        assert!(!s.holds("wlp4s0", t0 + SETTLE));
++
++        assert!(s.apply_state_changed("/d/4", 110, 100, t0 + Duration::from_secs(6)));
++        assert!(s.apply_state_changed("/d/4", 30, 110, t0 + Duration::from_secs(6)));
++        assert!(s.apply_state_changed("/d/4", 40, 30, t0 + Duration::from_secs(7)));
++        assert!(s.apply_state_changed("/d/4", 100, 40, t0 + Duration::from_secs(8)));
++
++        assert!(s.take_teardown("wlp4s0"));
++        assert!(!s.take_teardown("wlp4s0"));
++        assert!(s.holds("wlp4s0", t0 + Duration::from_secs(12)));
++        assert!(!s.holds("wlp4s0", t0 + Duration::from_secs(13)));
++    }
++
++    #[test]
++    fn all_non_activated_states_hold_and_latch() {
++        let t0 = now();
++        for st in [0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 110, 120] {
++            let mut s = WatchState::default();
++            let mut devs = BTreeMap::new();
++            devs.insert(
++                "/d/4".into(),
++                DeviceState::new("wlp4s0".into(), 100, ap(1), t0),
++            );
++            s.begin_snapshot(":1.10".into(), devs);
++            assert!(
++                s.apply_state_changed("/d/4", st, 100, t0 + Duration::from_secs(10)),
++                "{st}"
++            );
++            assert!(s.holds("wlp4s0", t0 + Duration::from_secs(100)), "{st}");
++            assert!(s.take_teardown("wlp4s0"), "{st}");
++        }
++    }
++
++    #[test]
++    fn invalidated_state_resets_to_unknown_until_refreshed() {
++        let t0 = now();
++        let mut s = WatchState::default();
++        let mut devs = BTreeMap::new();
++        devs.insert(
++            "/d/4".into(),
++            DeviceState::new("wlp4s0".into(), 100, ap(1), t0),
++        );
++        s.begin_snapshot(":1.10".into(), devs);
++
++        let r = s.apply_properties_changed(
++            "/d/4",
++            NM_DEVICE,
++            &Value::Map(vec![]),
++            &Value::List(vec![Value::String("State".into())]),
++            t0 + Duration::from_secs(6),
++        );
++        assert!(r.wake && r.state);
++        // Even if ActiveAccessPoint arrives before State refresh, device stays held.
++        let r2 = s.apply_properties_changed(
++            "/d/4",
++            NM_WIRELESS,
++            &Value::Map(vec![(
++                Value::String("ActiveAccessPoint".into()),
++                Value::Variant(Box::new(Value::ObjectPath(
++                    "/org/freedesktop/NetworkManager/AccessPoint/2".into(),
++                ))),
++            )]),
++            &Value::List(vec![]),
++            t0 + Duration::from_secs(7),
++        );
++        assert!(r2.wake);
++        assert!(s.holds("wlp4s0", t0 + Duration::from_secs(60)));
++    }
++
++    #[test]
++    fn upsert_with_changed_ap_resettles_instead_of_holding_forever() {
++        let t0 = now();
++        let mut s = WatchState::default();
++        let mut devs = BTreeMap::new();
++        devs.insert(
++            "/d/4".into(),
++            DeviceState::new("wlp4s0".into(), 100, ap(1), t0),
++        );
++        s.begin_snapshot(":1.10".into(), devs);
++        let t1 = t0 + Duration::from_secs(10);
++        assert!(s.upsert_device("/d/4".into(), "wlp4s0".into(), 100, ap(2), t1));
++        assert!(s.take_teardown("wlp4s0"));
++        assert!(s.holds("wlp4s0", t1 + Duration::from_secs(4)));
++        assert!(!s.holds("wlp4s0", t1 + SETTLE));
++    }
++
++    #[test]
++    fn name_owner_changed_validates_bus_sender_and_path() {
++        let ok = Message {
++            kind: SIGNAL,
++            serial: 1,
++            head: Head {
++                sender: Some(BUS.into()),
++                path: Some(BUS_PATH.into()),
++                interface: Some(BUS.into()),
++                member: Some("NameOwnerChanged".into()),
++                ..Head::default()
++            },
++            signature: "sss".into(),
++            body: vec![],
++        };
++        assert!(is_valid_name_owner_signal(&ok));
++        let mut spoof = ok;
++        spoof.head.sender = Some(":1.999".into());
++        assert!(!is_valid_name_owner_signal(&spoof));
++    }
++
++    #[test]
++    fn disconnected_or_removed_device_is_scoped_and_fail_closed() {
++        let t0 = now();
++        let mut s = WatchState::default();
++        assert!(s.holds("wlp4s0", t0));
++        let mut devs = BTreeMap::new();
++        devs.insert(
++            "/d/4".into(),
++            DeviceState::new("wlp4s0".into(), 100, ap(1), t0),
++        );
++        devs.insert(
++            "/d/5".into(),
++            DeviceState::new("wlp5s0".into(), 100, ap(2), t0),
++        );
++        s.begin_snapshot(":1.10".into(), devs);
++        assert!(s.remove_device("/d/5"));
++        assert!(s.take_teardown("wlp5s0"));
++        assert!(!s.take_teardown("wlp4s0"));
++        s.set_disconnected();
++        assert!(s.holds("wlp4s0", t0 + Duration::from_secs(60)));
++        assert!(s.take_teardown("wlp4s0"));
++    }
++
++    #[test]
++    fn urgent_signal_during_slow_rpc_wakes_immediately() {
++        let (cli_stream, mut srv_stream) = UnixStream::pair().unwrap();
++        let (mut wake_rx, wake_tx) = UnixStream::pair().unwrap();
++        wake_rx.set_read_timeout(Some(Duration::from_millis(90))).unwrap();
++        let t0 = now();
++        let mut s = WatchState::default();
++        let mut devs = BTreeMap::new();
++        devs.insert(
++            "/d/4".into(),
++            DeviceState::new("wlp4s0".into(), 100, ap(1), t0),
++        );
++        s.begin_snapshot(":1.10".into(), devs);
++        let shared = Arc::new(Shared {
++            #[allow(
++                clippy::disallowed_types,
++                reason = "test mirrors Shared state lock"
++            )]
++            state: std::sync::Mutex::new(s),
++            ready: Condvar::new(),
++            stop: AtomicBool::new(false),
++        });
++        let mut client = Client {
++            tx: cli_stream.try_clone().unwrap(),
++            rx: Incoming::new(cli_stream),
++            serial: 0,
++            deferred: VecDeque::new(),
++            live: None,
++        };
++        client.attach_live(":1.10".into(), Arc::clone(&shared), wake_tx);
++
++        #[allow(
++            clippy::disallowed_methods,
++            reason = "unit test mock D-Bus peer thread"
++        )]
++        let server = thread::spawn(move || {
++            let mut req = Incoming::new(srv_stream.try_clone().unwrap());
++            let call = req.next().unwrap();
++            thread::sleep(Duration::from_millis(10));
++            let sig_head = Head {
++                path: Some("/d/4".into()),
++                interface: Some(NM_DEVICE.into()),
++                member: Some("StateChanged".into()),
++                sender: Some(":1.10".into()),
++                ..Head::default()
++            };
++            let sig = bus::write(
++                SIGNAL,
++                10,
++                &sig_head,
++                &[Arg::Word(110), Arg::Word(100), Arg::Word(0)],
++            )
++            .unwrap();
++            srv_stream.write_all(&sig).unwrap();
++            thread::sleep(Duration::from_millis(160));
++            let ret_head = Head {
++                reply: Some(call.serial),
++                sender: Some(":1.10".into()),
++                ..Head::default()
++            };
++            let ret_val = Arg::Word(100);
++            let ret = bus::write(RETURN, 11, &ret_head, &[Arg::Variant(&ret_val)]).unwrap();
++            srv_stream.write_all(&ret).unwrap();
++        });
++
++        let wait_started = now();
++        #[allow(
++            clippy::disallowed_methods,
++            reason = "unit test wake observer thread"
++        )]
++        let wake_waiter = thread::spawn(move || {
++            let mut b = [0_u8; 1];
++            let n = wake_rx.read(&mut b).unwrap();
++            (n, now().saturating_duration_since(wait_started))
++        });
++
++        let _ = client.get_prop("/d/4", NM_DEVICE, "State").unwrap();
++        let (n, elapsed) = wake_waiter.join().unwrap();
++        server.join().unwrap();
++        assert_eq!(n, 1);
++        assert!(elapsed < Duration::from_millis(90), "wake took {elapsed:?}");
++        let mut st = shared.state.lock().unwrap();
++        assert!(st.holds("wlp4s0", now() + Duration::from_secs(60)));
++        assert!(st.take_teardown("wlp4s0"));
++    }
++
++    #[test]
++    fn malformed_recognized_signals_force_resync() {
++        let cases = [
++            Message {
++                kind: SIGNAL,
++                serial: 1,
++                head: Head {
++                    sender: Some(":1.10".into()),
++                    path: Some("/d/4".into()),
++                    interface: Some(NM_DEVICE.into()),
++                    member: Some("StateChanged".into()),
++                    ..Head::default()
++                },
++                signature: "s".into(),
++                body: vec![],
++            },
++            Message {
++                kind: SIGNAL,
++                serial: 2,
++                head: Head {
++                    sender: Some(":1.10".into()),
++                    path: Some("/d/4".into()),
++                    interface: Some(DBUS_PROPS.into()),
++                    member: Some("PropertiesChanged".into()),
++                    ..Head::default()
++                },
++                signature: "s".into(),
++                body: vec![],
++            },
++            Message {
++                kind: SIGNAL,
++                serial: 3,
++                head: Head {
++                    sender: Some(BUS.into()),
++                    path: Some(BUS_PATH.into()),
++                    interface: Some(BUS.into()),
++                    member: Some("NameOwnerChanged".into()),
++                    ..Head::default()
++                },
++                signature: "sss".into(),
++                body: vec![],
++            },
++        ];
++        for msg in cases {
++            let (mut wake_rx, wake_tx) = UnixStream::pair().unwrap();
++            wake_rx.set_nonblocking(true).unwrap();
++            let t0 = now();
++            let mut s = WatchState::default();
++            let mut devs = BTreeMap::new();
++            devs.insert(
++                "/d/4".into(),
++                DeviceState::new("wlp4s0".into(), 100, ap(1), t0),
++            );
++            s.begin_snapshot(":1.10".into(), devs);
++            let shared = Arc::new(Shared {
++                #[allow(
++                    clippy::disallowed_types,
++                    reason = "test mirrors Shared state lock"
++                )]
++                state: std::sync::Mutex::new(s),
++                ready: Condvar::new(),
++                stop: AtomicBool::new(false),
++            });
++            assert!(handle_signal_immediate(&msg, ":1.10", &shared, &wake_tx).is_err());
++            let mut st = shared.state.lock().unwrap();
++            assert!(!st.connected);
++            assert!(st.take_teardown("wlp4s0"));
++            let mut b = [0_u8; 1];
++            assert_eq!(wake_rx.read(&mut b).unwrap(), 1);
++        }
++    }
++
++    #[test]
++    fn signal_during_device_added_read_invalidates_stale_state() {
++        let (cli_stream, mut srv_stream) = UnixStream::pair().unwrap();
++        let (mut wake_rx, wake_tx) = UnixStream::pair().unwrap();
++        wake_rx.set_nonblocking(true).unwrap();
++        let t0 = now();
++        let mut s = WatchState::default();
++        s.begin_snapshot(":1.10".into(), BTreeMap::new());
++        let shared = Arc::new(Shared {
++            #[allow(
++                clippy::disallowed_types,
++                reason = "test mirrors Shared state lock"
++            )]
++            state: std::sync::Mutex::new(s),
++            ready: Condvar::new(),
++            stop: AtomicBool::new(false),
++        });
++        let mut client = Client {
++            tx: cli_stream.try_clone().unwrap(),
++            rx: Incoming::new(cli_stream),
++            serial: 0,
++            deferred: VecDeque::new(),
++            live: None,
++        };
++        client.attach_live(":1.10".into(), Arc::clone(&shared), wake_tx.try_clone().unwrap());
++
++        #[allow(
++            clippy::disallowed_methods,
++            reason = "unit test mock D-Bus peer thread"
++        )]
++        let server = thread::spawn(move || {
++            let mut req = Incoming::new(srv_stream.try_clone().unwrap());
++            let c1 = req.next().unwrap(); // DeviceType
++            let v1 = Arg::Word(DEVICE_TYPE_WIFI);
++            let r1 = bus::write(
++                RETURN,
++                1,
++                &Head {
++                    reply: Some(c1.serial),
++                    sender: Some(":1.10".into()),
++                    ..Head::default()
++                },
++                &[Arg::Variant(&v1)],
++            )
++            .unwrap();
++            srv_stream.write_all(&r1).unwrap();
++            let c2 = req.next().unwrap(); // Interface
++            let v2 = Arg::Text("wlp4s0");
++            let r2 = bus::write(
++                RETURN,
++                2,
++                &Head {
++                    reply: Some(c2.serial),
++                    sender: Some(":1.10".into()),
++                    ..Head::default()
++                },
++                &[Arg::Variant(&v2)],
++            )
++            .unwrap();
++            srv_stream.write_all(&r2).unwrap();
++            let c3 = req.next().unwrap(); // State
++            let v3 = Arg::Word(STATE_ACTIVATED);
++            let r3 = bus::write(
++                RETURN,
++                3,
++                &Head {
++                    reply: Some(c3.serial),
++                    sender: Some(":1.10".into()),
++                    ..Head::default()
++                },
++                &[Arg::Variant(&v3)],
++            )
++            .unwrap();
++            srv_stream.write_all(&r3).unwrap();
++            let c4 = req.next().unwrap(); // ActiveAccessPoint
++            // Inject StateChanged for /d/9 before answering AP read.
++            let sig = bus::write(
++                SIGNAL,
++                10,
++                &Head {
++                    path: Some("/d/9".into()),
++                    interface: Some(NM_DEVICE.into()),
++                    member: Some("StateChanged".into()),
++                    sender: Some(":1.10".into()),
++                    ..Head::default()
++                },
++                &[Arg::Word(110), Arg::Word(100), Arg::Word(0)],
++            )
++            .unwrap();
++            srv_stream.write_all(&sig).unwrap();
++            let v4 = Arg::Path("/org/freedesktop/NetworkManager/AccessPoint/1");
++            let r4 = bus::write(
++                RETURN,
++                4,
++                &Head {
++                    reply: Some(c4.serial),
++                    sender: Some(":1.10".into()),
++                    ..Head::default()
++                },
++                &[Arg::Variant(&v4)],
++            )
++            .unwrap();
++            srv_stream.write_all(&r4).unwrap();
++        });
++
++        let path = "/d/9".to_owned();
++        let gen_before = shared.state.lock().ok().map(|mut s| {
++            s.pending_added = Some(path.clone());
++            s.generation
++        });
++        let read = client.read_wifi_device(&path);
++        server.join().unwrap();
++        assert!(matches!(read, ReadDevice::Wifi(_)));
++        let res = finish_added_device(&shared, &wake_tx, path, read, gen_before);
++        assert!(res.is_err());
++        let st = shared.state.lock().unwrap();
++        assert!(st.pending_added.is_none());
++        assert!(!st.connected);
++        assert!(st.devices.is_empty());
++        assert!(st.holds("wlp4s0", t0 + Duration::from_secs(60)));
++        let mut b = [0_u8; 1];
++        assert_eq!(wake_rx.read(&mut b).unwrap(), 1);
++    }
++
++    #[test]
++    fn malformed_property_inner_type_forces_resync() {
++        let t0 = now();
++        let cases = [
++            (
++                NM_DEVICE,
++                Value::Map(vec![(
++                    Value::String("State".into()),
++                    Value::Variant(Box::new(Value::String("100".into()))),
++                )]),
++            ),
++            (
++                NM_DEVICE,
++                Value::Map(vec![(
++                    Value::String("Interface".into()),
++                    Value::Variant(Box::new(Value::Number(4))),
++                )]),
++            ),
++            (
++                NM_WIRELESS,
++                Value::Map(vec![(
++                    Value::String("ActiveAccessPoint".into()),
++                    Value::Variant(Box::new(Value::Number(1))),
++                )]),
++            ),
++        ];
++        for (iface, changed) in cases {
++            let mut s = WatchState::default();
++            let mut devs = BTreeMap::new();
++            devs.insert(
++                "/d/4".into(),
++                DeviceState::new("wlp4s0".into(), 100, ap(1), t0),
++            );
++            s.begin_snapshot(":1.10".into(), devs);
++            let r = s.apply_properties_changed("/d/4", iface, &changed, &Value::List(vec![]), t0);
++            assert!(r.malformed, "{iface}");
++        }
++    }
++
++    fn encode_props_changed(prop_iface: &str, key: &str, val_sig: &str, val_bytes: &[u8]) -> Message {
++        fn pad(out: &mut Vec<u8>, align: usize) {
++            let rem = out.len().checked_rem(align).unwrap_or(0);
++            if rem != 0 {
++                out.resize(out.len().saturating_add(align.saturating_sub(rem)), 0);
++            }
++        }
++        fn put_str(out: &mut Vec<u8>, s: &str) {
++            pad(out, 4);
++            let len = u32::try_from(s.len()).unwrap();
++            out.extend_from_slice(&len.to_le_bytes());
++            out.extend_from_slice(s.as_bytes());
++            out.push(0);
++        }
++        let mut body = Vec::new();
++        put_str(&mut body, prop_iface);
++        // a{sv}
++        pad(&mut body, 4);
++        let len_at = body.len();
++        body.extend_from_slice(&0_u32.to_le_bytes());
++        pad(&mut body, 8);
++        let start = body.len();
++        put_str(&mut body, key);
++        let sig_len = u8::try_from(val_sig.len()).unwrap();
++        body.push(sig_len);
++        body.extend_from_slice(val_sig.as_bytes());
++        body.push(0);
++        if matches!(val_sig, "i" | "u" | "s" | "o") {
++            pad(&mut body, 4);
++        }
++        body.extend_from_slice(val_bytes);
++        let dict_len = u32::try_from(body.len().saturating_sub(start)).unwrap();
++        if let Some(slot) = body.get_mut(len_at..len_at.saturating_add(4)) {
++            slot.copy_from_slice(&dict_len.to_le_bytes());
++        }
++        // as (empty invalidated list)
++        pad(&mut body, 4);
++        body.extend_from_slice(&0_u32.to_le_bytes());
++        Message {
++            kind: SIGNAL,
++            serial: 99,
++            head: Head {
++                path: Some("/d/4".into()),
++                interface: Some(DBUS_PROPS.into()),
++                member: Some("PropertiesChanged".into()),
++                sender: Some(":1.10".into()),
++                ..Head::default()
++            },
++            signature: "sa{sv}as".into(),
++            body,
++        }
++    }
++
++    #[test]
++    fn wire_encoded_malformed_property_types_fail_closed() {
++        fn enc_str(s: &str) -> Vec<u8> {
++            let mut b = Vec::new();
++            let len = u32::try_from(s.len()).unwrap();
++            b.extend_from_slice(&len.to_le_bytes());
++            b.extend_from_slice(s.as_bytes());
++            b.push(0);
++            b
++        }
++        let bad_cases = [
++            encode_props_changed(NM_DEVICE, "State", "i", &100_i32.to_le_bytes()),
++            encode_props_changed(NM_DEVICE, "Interface", "o", &enc_str("/wlp4s0")),
++            encode_props_changed(
++                NM_WIRELESS,
++                "ActiveAccessPoint",
++                "s",
++                &enc_str("/org/freedesktop/NetworkManager/AccessPoint/2"),
++            ),
++        ];
++        for msg in bad_cases {
++            let (mut wake_rx, wake_tx) = UnixStream::pair().unwrap();
++            wake_rx.set_nonblocking(true).unwrap();
++            let t0 = now();
++            let mut s = WatchState::default();
++            let mut devs = BTreeMap::new();
++            devs.insert(
++                "/d/4".into(),
++                DeviceState::new("wlp4s0".into(), 100, ap(1), t0),
++            );
++            s.begin_snapshot(":1.10".into(), devs);
++            let shared = Arc::new(Shared {
++                #[allow(
++                    clippy::disallowed_types,
++                    reason = "test mirrors Shared state lock"
++                )]
++                state: std::sync::Mutex::new(s),
++                ready: Condvar::new(),
++                stop: AtomicBool::new(false),
++            });
++            assert!(handle_signal_immediate(&msg, ":1.10", &shared, &wake_tx).is_err());
++            let mut st = shared.state.lock().unwrap();
++            assert!(!st.connected);
++            assert!(st.take_teardown("wlp4s0"));
++            let mut b = [0_u8; 1];
++            assert_eq!(wake_rx.read(&mut b).unwrap(), 1);
++        }
++
++        // Control: genuine object path ActiveAccessPoint succeeds and latches teardown.
++        let ok_msg = encode_props_changed(
++            NM_WIRELESS,
++            "ActiveAccessPoint",
++            "o",
++            &enc_str("/org/freedesktop/NetworkManager/AccessPoint/2"),
++        );
++        let (mut wake_rx, wake_tx) = UnixStream::pair().unwrap();
++        wake_rx.set_nonblocking(true).unwrap();
++        let t0 = now();
++        let mut s = WatchState::default();
++        let mut devs = BTreeMap::new();
++        devs.insert(
++            "/d/4".into(),
++            DeviceState::new("wlp4s0".into(), 100, ap(1), t0),
++        );
++        s.begin_snapshot(":1.10".into(), devs);
++        let shared = Arc::new(Shared {
++            #[allow(
++                clippy::disallowed_types,
++                reason = "test mirrors Shared state lock"
++            )]
++            state: std::sync::Mutex::new(s),
++            ready: Condvar::new(),
++            stop: AtomicBool::new(false),
++        });
++        assert!(matches!(
++            handle_signal_immediate(&ok_msg, ":1.10", &shared, &wake_tx),
++            Ok(None)
++        ));
++        let mut st = shared.state.lock().unwrap();
++        assert!(st.connected);
++        assert_eq!(
++            st.devices.get("/d/4").and_then(|d| d.active_ap.clone()),
++            ap(2)
++        );
++        assert!(st.take_teardown("wlp4s0"));
++        let mut b = [0_u8; 1];
++        assert_eq!(wake_rx.read(&mut b).unwrap(), 1);
++    }
++
++    #[test]
++    fn wire_encoded_nested_variants_and_bad_signatures_fail_closed() {
++        fn pad(out: &mut Vec<u8>, align: usize) {
++            let rem = out.len().checked_rem(align).unwrap_or(0);
++            if rem != 0 {
++                out.resize(out.len().saturating_add(align.saturating_sub(rem)), 0);
++            }
++        }
++        fn put_str(out: &mut Vec<u8>, s: &str) {
++            pad(out, 4);
++            let len = u32::try_from(s.len()).unwrap();
++            out.extend_from_slice(&len.to_le_bytes());
++            out.extend_from_slice(s.as_bytes());
++            out.push(0);
++        }
++        fn enc_str(s: &str) -> Vec<u8> {
++            let mut b = Vec::new();
++            let len = u32::try_from(s.len()).unwrap();
++            b.extend_from_slice(&len.to_le_bytes());
++            b.extend_from_slice(s.as_bytes());
++            b.push(0);
++            b
++        }
++        fn enc_nested(prop_iface: &str, key: &str, inner_sig: &str, inner_bytes: &[u8]) -> Message {
++            let mut body = Vec::new();
++            put_str(&mut body, prop_iface);
++            pad(&mut body, 4);
++            let len_at = body.len();
++            body.extend_from_slice(&0_u32.to_le_bytes());
++            pad(&mut body, 8);
++            let start = body.len();
++            put_str(&mut body, key);
++            // Outer variant signature: "v"
++            body.extend_from_slice(&[1, b'v', 0]);
++            // Inner variant signature: inner_sig
++            let sig_len = u8::try_from(inner_sig.len()).unwrap();
++            body.push(sig_len);
++            body.extend_from_slice(inner_sig.as_bytes());
++            body.push(0);
++            if matches!(inner_sig, "u" | "i" | "s" | "o") {
++                pad(&mut body, 4);
++            }
++            body.extend_from_slice(inner_bytes);
++            let dict_len = u32::try_from(body.len().saturating_sub(start)).unwrap();
++            if let Some(slot) = body.get_mut(len_at..len_at.saturating_add(4)) {
++                slot.copy_from_slice(&dict_len.to_le_bytes());
++            }
++            pad(&mut body, 4);
++            body.extend_from_slice(&0_u32.to_le_bytes());
++            Message {
++                kind: SIGNAL,
++                serial: 100,
++                head: Head {
++                    path: Some("/d/4".into()),
++                    interface: Some(DBUS_PROPS.into()),
++                    member: Some("PropertiesChanged".into()),
++                    sender: Some(":1.10".into()),
++                    ..Head::default()
++                },
++                signature: "sa{sv}as".into(),
++                body,
++            }
++        }
++        let nested_cases = [
++            enc_nested(NM_DEVICE, "State", "u", &100_u32.to_le_bytes()),
++            enc_nested(NM_DEVICE, "Interface", "s", &enc_str("wlp4s0")),
++            enc_nested(
++                NM_WIRELESS,
++                "ActiveAccessPoint",
++                "o",
++                &enc_str("/org/freedesktop/NetworkManager/AccessPoint/2"),
++            ),
++        ];
++        // Confirm every nested-variant fixture actually decodes as two Variant layers before rejection.
++        for msg in &nested_cases {
++            let args = msg.args().expect("nested variant fixture must decode");
++            let entries = args
++                .get(1)
++                .and_then(Value::map_entries)
++                .expect("map");
++            let inner = entries
++                .first()
++                .and_then(|(_, v)| v.variant())
++                .expect("outer variant");
++            assert!(inner.variant().is_some(), "inner variant layer missing");
++        }
++        let bad_sig_cases = [
++            Message {
++                kind: SIGNAL,
++                serial: 1,
++                head: Head {
++                    sender: Some(":1.10".into()),
++                    path: Some("/d/4".into()),
++                    interface: Some(NM_DEVICE.into()),
++                    member: Some("StateChanged".into()),
++                    ..Head::default()
++                },
++                signature: "uu".into(),
++                body: [110_u32.to_le_bytes(), 100_u32.to_le_bytes()].concat(),
++            },
++            Message {
++                kind: SIGNAL,
++                serial: 2,
++                head: Head {
++                    sender: Some(":1.10".into()),
++                    path: Some("/d/4".into()),
++                    interface: Some(DBUS_PROPS.into()),
++                    member: Some("PropertiesChanged".into()),
++                    ..Head::default()
++                },
++                signature: "sa{sv}".into(),
++                body: vec![],
++            },
++            Message {
++                kind: SIGNAL,
++                serial: 3,
++                head: Head {
++                    sender: Some(BUS.into()),
++                    path: Some(BUS_PATH.into()),
++                    interface: Some(BUS.into()),
++                    member: Some("NameOwnerChanged".into()),
++                    ..Head::default()
++                },
++                signature: "ss".into(),
++                body: vec![],
++            },
++        ];
++        for msg in nested_cases.into_iter().chain(bad_sig_cases) {
++            let (mut wake_rx, wake_tx) = UnixStream::pair().unwrap();
++            wake_rx.set_nonblocking(true).unwrap();
++            let t0 = now();
++            let mut s = WatchState::default();
++            let mut devs = BTreeMap::new();
++            devs.insert(
++                "/d/4".into(),
++                DeviceState::new("wlp4s0".into(), 100, ap(1), t0),
++            );
++            s.begin_snapshot(":1.10".into(), devs);
++            let shared = Arc::new(Shared {
++                #[allow(
++                    clippy::disallowed_types,
++                    reason = "test mirrors Shared state lock"
++                )]
++                state: std::sync::Mutex::new(s),
++                ready: Condvar::new(),
++                stop: AtomicBool::new(false),
++            });
++            assert!(
++                handle_signal_immediate(&msg, ":1.10", &shared, &wake_tx).is_err(),
++                "expected fail-closed for sig={} member={:?}",
++                msg.signature,
++                msg.head.member
++            );
++            let mut st = shared.state.lock().unwrap();
++            assert!(!st.connected);
++            assert!(st.take_teardown("wlp4s0"));
++            let mut b = [0_u8; 1];
++            assert_eq!(wake_rx.read(&mut b).unwrap(), 1);
++        }
++    }
++}
+diff --git a/crates/reims-vgpu-awdl-radio/src/manager/bus.rs b/crates/reims-vgpu-awdl-radio/src/manager/bus.rs
+new file mode 100644
+index 0000000..1d421e8
+--- /dev/null
++++ b/crates/reims-vgpu-awdl-radio/src/manager/bus.rs
+@@ -0,0 +1,769 @@
++//! A minimal read-only D-Bus wire codec and Unix-socket transport for watching
++//! NetworkManager's system-bus state signals without extra crate dependencies.
++//!
++//! Only little-endian messages without file descriptors are handled, and message
++//! sizes and nesting depths are tightly bounded.
++
++use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
++use std::os::unix::net::UnixStream;
++use std::path::Path;
++use std::time::Duration;
++
++/// The bus daemon's well-known name.
++pub(super) const BUS: &str = "org.freedesktop.DBus";
++/// The bus daemon's object path.
++pub(super) const BUS_PATH: &str = "/org/freedesktop/DBus";
++
++/// A method call.
++pub(super) const CALL: u8 = 1;
++/// A method return.
++pub(super) const RETURN: u8 = 2;
++/// An error reply.
++pub(super) const ERROR: u8 = 3;
++/// A broadcast signal.
++pub(super) const SIGNAL: u8 = 4;
++
++/// Maximum accepted D-Bus message size (4 MiB).
++const MESSAGE_MAX: usize = 4 << 20;
++/// Maximum type nesting depth.
++const DEPTH_MAX: usize = 32;
++/// Maximum authentication line length.
++const LINE_MAX: u64 = 4096;
++
++const PATH: u8 = 1;
++const INTERFACE: u8 = 2;
++const MEMBER: u8 = 3;
++const ERROR_NAME: u8 = 4;
++const REPLY: u8 = 5;
++const DESTINATION: u8 = 6;
++const SENDER: u8 = 7;
++const SIGNATURE: u8 = 8;
++
++fn invalid() -> io::Error {
++    io::ErrorKind::InvalidData.into()
++}
++
++fn align_up(at: usize, to: usize) -> Option<usize> {
++    if to <= 1 {
++        return Some(at);
++    }
++    let rem = at.checked_rem(to)?;
++    if rem == 0 {
++        Some(at)
++    } else {
++        at.checked_add(to.checked_sub(rem)?)
++    }
++}
++
++fn pad(out: &mut Vec<u8>, to: usize) -> bool {
++    let Some(target) = align_up(out.len(), to) else {
++        return false;
++    };
++    out.resize(target, 0);
++    true
++}
++
++fn put_text(out: &mut Vec<u8>, text: &str) -> bool {
++    let Ok(len) = u32::try_from(text.len()) else {
++        return false;
++    };
++    if !pad(out, 4) {
++        return false;
++    }
++    out.extend_from_slice(&len.to_le_bytes());
++    out.extend_from_slice(text.as_bytes());
++    out.push(0);
++    true
++}
++
++fn put_signature(out: &mut Vec<u8>, signature: &str) -> bool {
++    let Ok(len) = u8::try_from(signature.len()) else {
++        return false;
++    };
++    out.push(len);
++    out.extend_from_slice(signature.as_bytes());
++    out.push(0);
++    true
++}
++
++fn put_array(out: &mut Vec<u8>, item_align: usize, body: impl FnOnce(&mut Vec<u8>) -> bool) -> bool {
++    if !pad(out, 4) {
++        return false;
++    }
++    let length_at = out.len();
++    out.extend_from_slice(&[0; 4]);
++    if !pad(out, item_align) {
++        return false;
++    }
++    let start = out.len();
++    if !body(out) {
++        return false;
++    }
++    let Some(bytes) = out.len().checked_sub(start) else {
++        return false;
++    };
++    let Ok(bytes) = u32::try_from(bytes) else {
++        return false;
++    };
++    let Some(slot) = out.get_mut(length_at..length_at.saturating_add(4)) else {
++        return false;
++    };
++    slot.copy_from_slice(&bytes.to_le_bytes());
++    true
++}
++
++/// A decoded D-Bus value preserving exact wire types so malformed signals fail closed.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub(super) enum Value {
++    Bool(bool),
++    Byte(u8),
++    U32(u32),
++    Number(i64),
++    String(String),
++    ObjectPath(String),
++    Signature(String),
++    Bytes(Vec<u8>),
++    List(Vec<Value>),
++    Map(Vec<(Value, Value)>),
++    Variant(Box<Value>),
++    Other,
++}
++
++impl Value {
++    pub(super) fn variant(&self) -> Option<&Value> {
++        match self {
++            Value::Variant(inner) => Some(inner),
++            _ => None,
++        }
++    }
++
++    pub(super) fn into_variant(self) -> Option<Value> {
++        match self {
++            Value::Variant(inner) => Some(*inner),
++            _ => None,
++        }
++    }
++
++    pub(super) fn byte(&self) -> Option<u8> {
++        match self {
++            Value::Byte(v) => Some(*v),
++            _ => None,
++        }
++    }
++
++    pub(super) fn u32(&self) -> Option<u32> {
++        match self {
++            Value::U32(v) => Some(*v),
++            _ => None,
++        }
++    }
++
++    pub(super) fn string(&self) -> Option<&str> {
++        match self {
++            Value::String(s) => Some(s),
++            _ => None,
++        }
++    }
++
++    pub(super) fn object_path(&self) -> Option<&str> {
++        match self {
++            Value::ObjectPath(s) => Some(s),
++            _ => None,
++        }
++    }
++
++    pub(super) fn signature(&self) -> Option<&str> {
++        match self {
++            Value::Signature(s) => Some(s),
++            _ => None,
++        }
++    }
++
++    pub(super) fn list(&self) -> &[Value] {
++        match self {
++            Value::List(v) => v,
++            _ => &[],
++        }
++    }
++
++    pub(super) fn map_entries(&self) -> Option<&[(Value, Value)]> {
++        match self {
++            Value::Map(v) => Some(v.as_slice()),
++            _ => None,
++        }
++    }
++}
++
++/// An outgoing D-Bus method argument.
++pub(super) enum Arg<'a> {
++    Text(&'a str),
++    #[allow(dead_code)]
++    Path(&'a str),
++    #[allow(dead_code)]
++    Word(u32),
++    #[cfg(test)]
++    Variant(&'a Arg<'a>),
++}
++
++impl Arg<'_> {
++    fn signature(&self) -> &'static str {
++        match self {
++            Arg::Text(_) => "s",
++            Arg::Path(_) => "o",
++            Arg::Word(_) => "u",
++            #[cfg(test)]
++            Arg::Variant(_) => "v",
++        }
++    }
++
++    fn put(&self, out: &mut Vec<u8>) -> bool {
++        match self {
++            Arg::Text(s) | Arg::Path(s) => put_text(out, s),
++            Arg::Word(v) => {
++                if !pad(out, 4) {
++                    return false;
++                }
++                out.extend_from_slice(&v.to_le_bytes());
++                true
++            }
++            #[cfg(test)]
++            Arg::Variant(inner) => put_signature(out, inner.signature()) && inner.put(out),
++        }
++    }
++}
++
++/// D-Bus header fields.
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++pub(super) struct Head {
++    pub(super) path: Option<String>,
++    pub(super) interface: Option<String>,
++    pub(super) member: Option<String>,
++    pub(super) error: Option<String>,
++    pub(super) reply: Option<u32>,
++    pub(super) destination: Option<String>,
++    pub(super) sender: Option<String>,
++}
++
++/// A decoded D-Bus message.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub(super) struct Message {
++    pub(super) kind: u8,
++    pub(super) serial: u32,
++    pub(super) head: Head,
++    pub(super) signature: String,
++    pub(super) body: Vec<u8>,
++}
++
++/// Encodes a D-Bus message with `NO_AUTO_START` set for method calls.
++pub(super) fn write(kind: u8, serial: u32, head: &Head, args: &[Arg<'_>]) -> Option<Vec<u8>> {
++    const NO_REPLY: u8 = 1;
++    const NO_AUTO_START: u8 = 2;
++
++    let mut body = Vec::with_capacity(128);
++    let mut signature = String::new();
++    for arg in args {
++        signature.push_str(arg.signature());
++        if !arg.put(&mut body) {
++            return None;
++        }
++    }
++    let body_len = u32::try_from(body.len()).ok()?;
++    let flags = if kind == CALL { NO_AUTO_START } else { NO_REPLY };
++    let mut out = Vec::with_capacity(body.len().saturating_add(128));
++    out.extend_from_slice(&[b'l', kind, flags, 1]);
++    out.extend_from_slice(&body_len.to_le_bytes());
++    out.extend_from_slice(&serial.to_le_bytes());
++    let ok = put_array(&mut out, 8, |out| {
++        let field = |out: &mut Vec<u8>, code: u8, kind: &str, text: &Option<String>| -> bool {
++            let Some(text) = text else { return true };
++            pad(out, 8) && {
++                out.push(code);
++                put_signature(out, kind) && put_text(out, text)
++            }
++        };
++        if !field(out, PATH, "o", &head.path)
++            || !field(out, INTERFACE, "s", &head.interface)
++            || !field(out, MEMBER, "s", &head.member)
++            || !field(out, ERROR_NAME, "s", &head.error)
++            || !field(out, DESTINATION, "s", &head.destination)
++            || !field(out, SENDER, "s", &head.sender)
++        {
++            return false;
++        }
++        if let Some(reply) = head.reply {
++            if !pad(out, 8) {
++                return false;
++            }
++            out.push(REPLY);
++            if !put_signature(out, "u") || !Arg::Word(reply).put(out) {
++                return false;
++            }
++        }
++        if !signature.is_empty() {
++            if !pad(out, 8) {
++                return false;
++            }
++            out.push(SIGNATURE);
++            if !put_signature(out, "g") || !put_signature(out, &signature) {
++                return false;
++            }
++        }
++        true
++    });
++    if !ok || !pad(&mut out, 8) {
++        return None;
++    }
++    out.extend_from_slice(&body);
++    Some(out)
++}
++
++fn alignment(kind: u8) -> usize {
++    match kind {
++        b'n' | b'q' => 2,
++        b'b' | b'i' | b'u' | b'h' | b's' | b'o' | b'a' => 4,
++        b'x' | b't' | b'd' | b'(' | b'{' => 8,
++        _ => 1,
++    }
++}
++
++fn type_length(signature: &[u8], depth: usize) -> Option<usize> {
++    if depth > DEPTH_MAX {
++        return None;
++    }
++    let next_depth = depth.checked_add(1)?;
++    let close = match *signature.first()? {
++        b'y' | b'b' | b'n' | b'q' | b'i' | b'u' | b'x' | b't' | b'd' | b'h' | b's' | b'o'
++        | b'g' | b'v' => return Some(1),
++        b'a' => {
++            let inner = type_length(signature.get(1..)?, next_depth)?;
++            return inner.checked_add(1);
++        }
++        b'(' => b')',
++        b'{' => b'}',
++        _ => return None,
++    };
++    let mut at: usize = 1;
++    let mut types: usize = 0;
++    while *signature.get(at)? != close {
++        let len = type_length(signature.get(at..)?, next_depth)?;
++        at = at.checked_add(len)?;
++        types = types.checked_add(1)?;
++    }
++    let whole = if close == b'}' { types == 2 } else { types > 0 };
++    if whole { at.checked_add(1) } else { None }
++}
++
++struct Reader<'a> {
++    bytes: &'a [u8],
++    at: usize,
++}
++
++impl<'a> Reader<'a> {
++    fn take(&mut self, length: usize) -> Option<&'a [u8]> {
++        let end = self.at.checked_add(length)?;
++        let bytes = self.bytes.get(self.at..end)?;
++        self.at = end;
++        Some(bytes)
++    }
++
++    fn align(&mut self, to: usize) -> Option<()> {
++        let target = align_up(self.at, to)?;
++        let skipped = target.checked_sub(self.at)?;
++        self.take(skipped).map(drop)
++    }
++
++    fn number<const N: usize>(&mut self) -> Option<[u8; N]> {
++        self.align(N)?;
++        self.take(N)?.first_chunk().copied()
++    }
++
++    fn word(&mut self) -> Option<u32> {
++        self.number().map(u32::from_le_bytes)
++    }
++
++    fn text(&mut self, length: usize) -> Option<String> {
++        let raw = self.take(length)?;
++        if self.take(1)? != [0] {
++            return None;
++        }
++        std::str::from_utf8(raw).ok().map(str::to_owned)
++    }
++
++    fn signature(&mut self) -> Option<String> {
++        let [len] = self.number()?;
++        self.text(usize::from(len))
++    }
++
++    fn value(&mut self, signature: &mut &[u8], depth: usize) -> Option<Value> {
++        if depth > DEPTH_MAX {
++            return None;
++        }
++        let next_depth = depth.checked_add(1)?;
++        let kind = *signature.first()?;
++        let whole = type_length(signature, depth)?;
++        let (own, rest) = signature.split_at_checked(whole)?;
++        *signature = rest;
++        let value = match kind {
++            b'y' => Value::Byte(*self.number::<1>()?.first()?),
++            b'n' => Value::Number(i64::from(i16::from_le_bytes(self.number()?))),
++            b'q' => Value::Number(i64::from(u16::from_le_bytes(self.number()?))),
++            b'i' => Value::Number(i64::from(i32::from_le_bytes(self.number()?))),
++            b'u' => Value::U32(self.word()?),
++            b'h' => Value::Number(i64::from(self.word()?)),
++            b'x' | b't' => Value::Number(i64::from_le_bytes(self.number()?)),
++            b'd' => {
++                self.number::<8>()?;
++                Value::Other
++            }
++            b'b' => Value::Bool(self.word()? != 0),
++            b's' => {
++                let len = usize::try_from(self.word()?).ok()?;
++                Value::String(self.text(len)?)
++            }
++            b'o' => {
++                let len = usize::try_from(self.word()?).ok()?;
++                Value::ObjectPath(self.text(len)?)
++            }
++            b'g' => Value::Signature(self.signature()?),
++            b'v' => {
++                let sig = self.signature()?;
++                let mut inner = sig.as_bytes();
++                let val = self.value(&mut inner, next_depth)?;
++                return inner.is_empty().then(|| Value::Variant(Box::new(val)));
++            }
++            b'(' => {
++                self.align(8)?;
++                let close = whole.checked_sub(1)?;
++                let mut inner = own.get(1..close)?;
++                let mut values = Vec::new();
++                while !inner.is_empty() {
++                    values.push(self.value(&mut inner, next_depth)?);
++                }
++                Value::List(values)
++            }
++            b'a' => self.array(own.get(1..)?, next_depth)?,
++            _ => return None,
++        };
++        Some(value)
++    }
++
++    fn array(&mut self, item: &[u8], depth: usize) -> Option<Value> {
++        let len = usize::try_from(self.word()?).ok()?;
++        let kind = *item.first()?;
++        self.align(alignment(kind))?;
++        if kind == b'y' {
++            return Some(Value::Bytes(self.take(len)?.to_vec()));
++        }
++        let end = self.at.checked_add(len)?;
++        if end > self.bytes.len() {
++            return None;
++        }
++        let pair = if kind == b'{' {
++            let close = item.len().checked_sub(1)?;
++            Some(item.get(1..close)?)
++        } else {
++            None
++        };
++        let mut values = Vec::new();
++        let mut entries = Vec::new();
++        while self.at < end {
++            if let Some(mut pair_sig) = pair {
++                self.align(8)?;
++                let key = self.value(&mut pair_sig, depth)?;
++                let val = self.value(&mut pair_sig, depth)?;
++                if !pair_sig.is_empty() {
++                    return None;
++                }
++                entries.push((key, val));
++            } else {
++                let mut item_sig = item;
++                values.push(self.value(&mut item_sig, depth)?);
++            }
++        }
++        if self.at != end {
++            return None;
++        }
++        Some(if pair.is_some() {
++            Value::Map(entries)
++        } else {
++            Value::List(values)
++        })
++    }
++}
++
++impl Message {
++    /// Decodes the arguments according to `self.signature`.
++    pub(super) fn args(&self) -> Option<Vec<Value>> {
++        let mut reader = Reader {
++            bytes: &self.body,
++            at: 0,
++        };
++        let mut signature = self.signature.as_bytes();
++        let mut args = Vec::new();
++        while !signature.is_empty() {
++            args.push(reader.value(&mut signature, 0)?);
++        }
++        (reader.at == self.body.len()).then_some(args)
++    }
++
++    fn read(header_bytes: &[u8], body: Vec<u8>) -> Option<Message> {
++        let kind = *header_bytes.get(1)?;
++        let serial = Reader {
++            bytes: header_bytes,
++            at: 8,
++        }
++        .word()?;
++        let mut reader = Reader {
++            bytes: header_bytes,
++            at: 12,
++        };
++        let mut head = Head::default();
++        let mut signature = String::new();
++        let fields = reader.value(&mut &b"a(yv)"[..], 0)?;
++        for field in fields.list() {
++            let [code, value] = field.list() else {
++                return None;
++            };
++            let inner = value.variant()?;
++            match code.byte()? {
++                PATH => head.path = Some(inner.object_path()?.to_owned()),
++                INTERFACE => head.interface = Some(inner.string()?.to_owned()),
++                MEMBER => head.member = Some(inner.string()?.to_owned()),
++                ERROR_NAME => head.error = Some(inner.string()?.to_owned()),
++                REPLY => head.reply = Some(inner.u32()?),
++                DESTINATION => head.destination = Some(inner.string()?.to_owned()),
++                SENDER => head.sender = Some(inner.string()?.to_owned()),
++                SIGNATURE => signature = inner.signature()?.to_owned(),
++                _ => {}
++            }
++        }
++        Some(Message {
++            kind,
++            serial,
++            head,
++            signature,
++            body,
++        })
++    }
++}
++
++/// Incoming D-Bus message reader.
++pub(super) struct Incoming(BufReader<UnixStream>);
++
++impl Incoming {
++    pub(super) fn new(stream: UnixStream) -> Incoming {
++        Incoming(BufReader::new(stream))
++    }
++
++    pub(super) fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
++        self.0.get_ref().set_read_timeout(timeout)
++    }
++
++    /// Reads the next message, treating a timeout before the first byte as idle (`Ok(None)`),
++    /// while a timeout mid-frame returns `Err(TimedOut)` so the caller reconnects cleanly.
++    pub(super) fn next_idle(
++        &mut self,
++        idle_timeout: Duration,
++        frame_timeout: Duration,
++    ) -> io::Result<Option<Message>> {
++        const FIXED: usize = 16;
++        self.0.get_ref().set_read_timeout(Some(idle_timeout))?;
++        let mut bytes = vec![0; FIXED];
++        let first_byte = loop {
++            let mut first = [0_u8; 1];
++            match self.0.read(&mut first) {
++                Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
++                Ok(_) => break *first.first().ok_or_else(invalid)?,
++                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
++                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
++                    return Ok(None);
++                }
++                Err(e) => return Err(e),
++            }
++        };
++        if let Some(slot) = bytes.first_mut() {
++            *slot = first_byte;
++        }
++        self.0.get_ref().set_read_timeout(Some(frame_timeout))?;
++        let rest_fixed = bytes.get_mut(1..).ok_or_else(invalid)?;
++        self.0.read_exact(rest_fixed)?;
++        Self::finish_read(&mut self.0, bytes).map(Some)
++    }
++
++    pub(super) fn next(&mut self) -> io::Result<Message> {
++        const FIXED: usize = 16;
++        let mut bytes = vec![0; FIXED];
++        self.0.read_exact(&mut bytes)?;
++        Self::finish_read(&mut self.0, bytes)
++    }
++
++    fn finish_read(reader: &mut BufReader<UnixStream>, mut bytes: Vec<u8>) -> io::Result<Message> {
++        const FIXED: usize = 16;
++        if bytes.first() != Some(&b'l') {
++            return Err(invalid());
++        }
++        let body_len = Reader {
++            bytes: &bytes,
++            at: 4,
++        }
++        .word()
++        .and_then(|v| usize::try_from(v).ok())
++        .ok_or_else(invalid)?;
++        let fields_len = Reader {
++            bytes: &bytes,
++            at: 12,
++        }
++        .word()
++        .and_then(|v| usize::try_from(v).ok())
++        .ok_or_else(invalid)?;
++        let head_end = align_up(FIXED.checked_add(fields_len).ok_or_else(invalid)?, 8)
++            .ok_or_else(invalid)?;
++        if head_end.checked_add(body_len).is_none_or(|n| n > MESSAGE_MAX) {
++            return Err(invalid());
++        }
++        bytes.resize(head_end, 0);
++        let tail = bytes.get_mut(FIXED..).ok_or_else(invalid)?;
++        reader.read_exact(tail)?;
++        let mut body = vec![0; body_len];
++        reader.read_exact(&mut body)?;
++        Message::read(&bytes, body).ok_or_else(invalid)
++    }
++
++    fn admitted(&mut self) -> io::Result<()> {
++        for _ in 0..2 {
++            let mut line = String::new();
++            (&mut self.0).take(LINE_MAX).read_line(&mut line)?;
++            if line.starts_with("OK ") && line.ends_with('\n') {
++                return Ok(());
++            }
++            if line != "DATA\r\n" {
++                break;
++            }
++        }
++        Err(io::ErrorKind::PermissionDenied.into())
++    }
++}
++
++/// Connects and authenticates via `EXTERNAL` using Unix peer credentials.
++pub(super) fn open(path: &Path, timeout: Duration) -> io::Result<(UnixStream, Incoming)> {
++    let mut stream = UnixStream::connect(path)?;
++    stream.set_write_timeout(Some(timeout))?;
++    stream.set_read_timeout(Some(timeout))?;
++    let mut incoming = Incoming::new(stream.try_clone()?);
++    stream.write_all(b"\0AUTH EXTERNAL\r\nDATA\r\nBEGIN\r\n")?;
++    incoming.admitted()?;
++    Ok((stream, incoming))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn roundtrip(kind: u8, serial: u32, head: &Head, args: &[Arg<'_>]) -> Message {
++        let raw = write(kind, serial, head, args).expect("encode");
++        let (mut tx, rx) = UnixStream::pair().expect("pair");
++        tx.write_all(&raw).expect("write");
++        drop(tx);
++        Incoming::new(rx).next().expect("decode")
++    }
++
++    #[test]
++    fn encodes_and_decodes_method_calls_and_replies() {
++        let head = Head {
++            path: Some("/org/freedesktop/NetworkManager".into()),
++            interface: Some("org.freedesktop.DBus.Properties".into()),
++            member: Some("Get".into()),
++            destination: Some("org.freedesktop.NetworkManager".into()),
++            ..Head::default()
++        };
++        let msg = roundtrip(
++            CALL,
++            42,
++            &head,
++            &[
++                Arg::Text("org.freedesktop.NetworkManager.Device"),
++                Arg::Text("State"),
++            ],
++        );
++        assert_eq!((msg.kind, msg.serial), (CALL, 42));
++        assert_eq!(msg.head, head);
++        assert_eq!(msg.signature, "ss");
++        let args = msg.args().expect("args");
++        assert_eq!(args[0].string(), Some("org.freedesktop.NetworkManager.Device"));
++        assert_eq!(args[1].string(), Some("State"));
++    }
++
++    #[test]
++    fn decodes_state_changed_signal_tuple() {
++        let mut body = Vec::new();
++        Arg::Word(40).put(&mut body);
++        Arg::Word(100).put(&mut body);
++        Arg::Word(0).put(&mut body);
++        let msg = Message {
++            kind: SIGNAL,
++            serial: 7,
++            head: Head {
++                path: Some("/org/freedesktop/NetworkManager/Devices/4".into()),
++                interface: Some("org.freedesktop.NetworkManager.Device".into()),
++                member: Some("StateChanged".into()),
++                sender: Some(":1.5".into()),
++                ..Head::default()
++            },
++            signature: "uuu".into(),
++            body,
++        };
++        let args = msg.args().expect("args");
++        assert_eq!(args[0].u32(), Some(40));
++        assert_eq!(args[1].u32(), Some(100));
++        assert_eq!(args[2].u32(), Some(0));
++    }
++
++    #[test]
++    fn rejects_truncated_or_bad_endian_messages() {
++        let (mut tx, rx) = UnixStream::pair().unwrap();
++        tx.write_all(b"B\x01\0\0\0\0\0\0\0\0\0\0\0\0\0\0").unwrap();
++        drop(tx);
++        assert!(Incoming::new(rx).next().is_err());
++
++        let msg = Message {
++            kind: SIGNAL,
++            serial: 1,
++            head: Head::default(),
++            signature: "sa{sv}as".into(),
++            body: vec![0; 5],
++        };
++        assert!(msg.args().is_none());
++    }
++
++    #[test]
++    fn next_idle_distinguishes_idle_timeout_from_mid_frame_timeout() {
++        let (_tx, rx) = UnixStream::pair().unwrap();
++        let mut incoming = Incoming::new(rx);
++        let res = incoming.next_idle(Duration::from_millis(20), Duration::from_millis(50));
++        assert!(matches!(res, Ok(None)));
++
++        let (mut tx, rx) = UnixStream::pair().unwrap();
++        tx.write_all(b"l\x01\x02").unwrap();
++        let mut incoming = Incoming::new(rx);
++        let err = incoming
++            .next_idle(Duration::from_millis(20), Duration::from_millis(20))
++            .unwrap_err();
++        assert!(matches!(
++            err.kind(),
++            ErrorKind::WouldBlock | ErrorKind::TimedOut
++        ));
++    }
++
++    #[test]
++    fn preserves_nested_variant_boundaries() {
++        let inner = Arg::Word(100);
++        let nested_in = Arg::Variant(&inner);
++        let msg = roundtrip(CALL, 1, &Head::default(), &[Arg::Variant(&nested_in)]);
++        assert_eq!(msg.signature, "v");
++        let args = msg.args().expect("args");
++        let once = args[0].variant().expect("outer variant");
++        assert_eq!(once.u32(), None);
++        let twice = once.variant().expect("inner variant");
++        assert_eq!(twice.u32(), Some(100));
++    }
++}
+diff --git a/crates/reims-vgpu-awdl-radio/src/memory.rs b/crates/reims-vgpu-awdl-radio/src/memory.rs
+index 1b20333..1c16113 100644
+--- a/crates/reims-vgpu-awdl-radio/src/memory.rs
++++ b/crates/reims-vgpu-awdl-radio/src/memory.rs
+@@ -103,7 +103,28 @@ impl Memory {
+             }
+             Some(line)
+         });
+-        Memory(lines.take(MOST).collect())
++        let mut kept: Vec<Line> = Vec::new();
++        let mut ordinary: usize = 0;
++        for line in lines {
++            if line.found.is_some_and(Found::is_for_good) {
++                kept.push(line);
++            } else if kept.len() < MOST {
++                ordinary = ordinary.saturating_add(1);
++                kept.push(line);
++            }
++        }
++        if kept.len() > MOST && ordinary > 0 {
++            let mut drop = kept.len().saturating_sub(MOST).min(ordinary);
++            kept.retain(|l| {
++                if drop > 0 && !l.found.is_some_and(Found::is_for_good) {
++                    drop = drop.saturating_sub(1);
++                    false
++                } else {
++                    true
++                }
++            });
++        }
++        Memory(kept)
+     }
+ 
+     /// The file's text.
+@@ -137,20 +158,41 @@ impl Memory {
+ 
+     fn put(&mut self, line: Line) {
+         if self.0.len() >= MOST {
+-            self.0.remove(0);
++            // Prefer evicting non-permanent entries; never evict a permanent fuse.
++            let Some(evict) = self
++                .0
++                .iter()
++                .position(|l| !l.found.is_some_and(Found::is_for_good))
++            else {
++                if line.found.is_some_and(Found::is_for_good) {
++                    self.0.push(line);
++                }
++                return;
++            };
++            self.0.remove(evict);
+         }
+         self.0.push(line);
+     }
+ 
+     /// Notes that a try of `card` begins, with the kernel's `release` and the computer's `start`
+-    /// now.
+-    pub fn begins(&mut self, card: &str, release: &str, start: &str) {
++    /// now. Returns `false` without mutating state if all slots hold permanent exclusions and
++    /// `card` is not already tracked.
++    pub fn begins(&mut self, card: &str, release: &str, start: &str) -> bool {
++        let name = clean(card);
++        let exists = self.0.iter().any(|l| l.card == name);
++        if !exists
++            && self.0.len() >= MOST
++            && self.0.iter().all(|l| l.found.is_some_and(Found::is_for_good))
++        {
++            return false;
++        }
+         let line = self.take(card, release);
+         self.put(Line {
+             trying: true,
+             start: clean(start),
+             ..line
+         });
++        true
+     }
+ 
+     /// Notes that the try of `card` came to nothing, neither good nor bad.
+@@ -232,7 +274,9 @@ mod tests {
+         for (then, release, start) in events {
+             let mut m = Memory::read(&text, start);
+             match then {
+-                Begins => m.begins("a card", release, start),
++                Begins => {
++                    let _ = m.begins("a card", release, start);
++                }
+                 LetBe => m.let_be("a card"),
+                 Finds(found) => m.note("a card", *found, release, start),
+             }
+@@ -360,4 +404,61 @@ mod tests {
+         assert_eq!(m.of("card 31 ", "7", ""), Some(Can));
+         assert_eq!(m.of("card 15 ", "7", ""), None);
+     }
++
++    #[test]
++    fn permanent_verdicts_are_not_evicted_by_non_permanent_entries() {
++        let mut m = Memory::default();
++        m.note("bad-card", Lost, "7.3", "s1");
++        m.note("hung-card", Hung, "7.3", "s1");
++        for n in 0..2 * MOST {
++            m.note(&format!("ok-{n}"), Can, "7.3", "s1");
++        }
++        assert_eq!(m.text().lines().count(), MOST);
++        assert_eq!(m.of("bad-card", "7.4", "s2"), Some(Lost));
++        assert_eq!(m.of("hung-card", "7.4", "s2"), Some(Hung));
++    }
++
++    #[test]
++    fn all_permanent_verdicts_are_never_evicted_by_ordinary_entry() {
++        let mut m = Memory::default();
++        for n in 0..MOST {
++            m.note(&format!("perm-{n}"), Lost, "7.3", "s1");
++        }
++        m.note("ordinary", Can, "7.3", "s1");
++        assert_eq!(m.text().lines().count(), MOST);
++        for n in 0..MOST {
++            assert_eq!(m.of(&format!("perm-{n}"), "7.4", "s2"), Some(Lost));
++        }
++        assert_eq!(m.of("ordinary", "7.3", "s1"), None);
++    }
++
++    #[test]
++    fn begins_refuses_new_card_when_all_slots_are_permanent() {
++        let mut m = Memory::default();
++        for n in 0..MOST {
++            m.note(&format!("perm-{n}"), Lost, "7.3", "s1");
++        }
++        assert!(!m.begins("new-card", "7.3", "s1"));
++        assert_eq!(m.text().lines().count(), MOST);
++        for n in 0..MOST {
++            assert_eq!(m.of(&format!("perm-{n}"), "7.4", "s2"), Some(Lost));
++        }
++        assert!(!m.text().contains("new-card"));
++    }
++
++    #[test]
++    fn seventeenth_permanent_verdict_is_retained_across_round_trip() {
++        let mut m = Memory::default();
++        for n in 0..MOST {
++            m.note(&format!("perm-{n}"), Lost, "7.3", "s1");
++        }
++        m.note("perm-16", Lost, "7.3", "s1");
++        let text = m.text();
++        assert_eq!(text.lines().count(), MOST + 1);
++        let read = Memory::read(&text, "s2");
++        assert_eq!(read.text().lines().count(), MOST + 1);
++        for n in 0..=MOST {
++            assert_eq!(read.of(&format!("perm-{n}"), "7.4", "s2"), Some(Lost));
++        }
++    }
+ }
+diff --git a/crates/reims-vgpu-awdl-radio/src/serve.rs b/crates/reims-vgpu-awdl-radio/src/serve.rs
+index 5d97680..b603c5d 100644
+--- a/crates/reims-vgpu-awdl-radio/src/serve.rs
++++ b/crates/reims-vgpu-awdl-radio/src/serve.rs
+@@ -11,6 +11,7 @@ use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+ use std::os::unix::net::{UnixListener, UnixStream};
+ use std::path::PathBuf;
+ use std::sync::Arc;
++use std::sync::atomic::{AtomicBool, Ordering};
+ use std::sync::mpsc::{Receiver, sync_channel};
+ use std::time::{Duration, Instant};
+ 
+@@ -33,6 +34,7 @@ use crate::gate::{self, Often};
+ use crate::host::{self, Seat};
+ use crate::joins::{self, Joins, Sign};
+ use crate::kernel::{self, Wifi, names};
++use crate::manager::Manager;
+ use crate::memory::{Found, Memory};
+ use crate::near;
+ use crate::netlink::Socket;
+@@ -75,9 +77,92 @@ const LOOKS_AROUND: u64 = 10_000_000;
+ const JOINS: u64 = 3_000_000;
+ const JOINS_AT_ONCE: u64 = 6;
+ /// How long a guest that asks for the radio while the host joins a network is kept waiting for its
+-/// answer, in microseconds: less than its process waits (`JOINS` in crates/reims-vgpu-wireless/src/
+-/// awdl.rs), and a guest told "busy" is back only after five seconds or more.
+-const WAITS: u64 = 12_000_000;
++/// answer, in microseconds: capped below the historical 481482c QEMU client's 5 s join deadline.
++const WAITS: u64 = 3_000_000;
++/// Named `poll(2)` slots.
++const POLL_STOP: usize = 0;
++const POLL_LISTENER: usize = 1;
++const POLL_EVENTS: usize = 2;
++const POLL_PACKETS: usize = 3;
++const POLL_WORK: usize = 4;
++const POLL_MANAGER: usize = 5;
++const POLL_GUESTS: usize = 6;
++/// MCC channel-switching and teardown cooldowns for `iwlmvm` coexistence.
++const MCC_DWELL_US: u64 = 15_000_000;
++const MCC_MIN_SWITCH_US: u64 = 15_000_000;
++const MCC_WINDOW_US: u64 = 60_000_000;
++const MCC_MAX_SWITCHES: usize = 3;
++const MCC_FAIL_COOLDOWN_US: u64 = 60_000_000;
++const MCC_TEARDOWN_COOLDOWN_US: u64 = 10_000_000;
++
++/// Outcome of attempting to move the active group owner to another channel.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum GoResult {
++    Moved,
++    Refused,
++    Deferred,
++    Failed,
++}
++
++/// Per-seat MCC `STOP_AP`/`START_AP` budget (survives guest reconnects).
++#[derive(Clone, Debug, Default)]
++struct HopBudget {
++    created_at: Option<u64>,
++    switches: Vec<u64>,
++    cooldown_until: u64,
++    recreate_after: u64,
++}
++
++impl HopBudget {
++    fn on_created(&mut self, now: u64) {
++        self.created_at = Some(now);
++    }
++
++    fn on_teardown(&mut self, now: u64) {
++        self.created_at = None;
++        self.recreate_after = self
++            .recreate_after
++            .max(now.saturating_add(MCC_TEARDOWN_COOLDOWN_US));
++    }
++
++    fn can_recreate(&self, now: u64) -> bool {
++        now >= self.recreate_after
++    }
++
++    fn can_switch(&mut self, now: u64) -> bool {
++        self.switches
++            .retain(|&at| now.saturating_sub(at) < MCC_WINDOW_US);
++        if now < self.cooldown_until {
++            return false;
++        }
++        if self
++            .created_at
++            .is_some_and(|at| now.saturating_sub(at) < MCC_DWELL_US)
++        {
++            return false;
++        }
++        if self
++            .switches
++            .last()
++            .is_some_and(|&at| now.saturating_sub(at) < MCC_MIN_SWITCH_US)
++        {
++            return false;
++        }
++        self.switches.len() < MCC_MAX_SWITCHES
++    }
++
++    fn on_switched(&mut self, now: u64) {
++        self.switches
++            .retain(|&at| now.saturating_sub(at) < MCC_WINDOW_US);
++        self.switches.push(now);
++    }
++
++    fn on_failed_or_rollback(&mut self, now: u64) {
++        self.cooldown_until = self
++            .cooldown_until
++            .max(now.saturating_add(MCC_FAIL_COOLDOWN_US));
++    }
++}
+ /// How long after a card gave the link up for a join it is asked whether it crashed, in microseconds:
+ /// a driver may take a moment to leave what tells of that.
+ const DOUBTS: u64 = 5_000_000;
+@@ -157,8 +242,8 @@ struct InUse {
+     mhz: u32,
+     /// Whether the host's connection was lost since, by nobody's choice.
+     lost: bool,
+-    /// What the card's crashes had left before ([`Seat::dumps`]).
+-    dumps: BTreeSet<OsString>,
++    /// What the card's crashes had left before ([`Seat::dumps`]), None once handed to `Doubt`.
++    dumps: Option<BTreeSet<OsString>>,
+     /// What the guest was told of as it started.
+     channels: Channels,
+     /// When the addresses in reach were looked up.
+@@ -210,8 +295,10 @@ impl InUse {
+ 
+     /// Whether the card crashed since it has the link.
+     fn crashed(&self) -> bool {
+-        let dumps = self.seat.as_ref().map(Seat::dumps);
+-        dumps.is_some_and(|dumps| !dumps.is_subset(&self.dumps))
++        self.seat
++            .as_ref()
++            .zip(self.dumps.as_ref())
++            .is_some_and(|(seat, dumps)| !seat.dumps().is_subset(dumps))
+     }
+ 
+     /// Takes the channels of the session that the guest plans now, where there is one.
+@@ -336,6 +423,8 @@ enum Why {
+     Trying,
+     /// The host joins a network with it.
+     Joins,
++    /// NetworkManager D-Bus monitor holds this card (return Busy immediately for 481482c QEMU).
++    ExternalHold,
+     /// Something that may pass.
+     Now(String),
+ }
+@@ -345,7 +434,7 @@ impl Why {
+     fn may_pass(&self) -> bool {
+         match self {
+             Why::No(no) => *no == No::Now,
+-            Why::Now(_) | Why::Trying | Why::Joins | Why::InUse(_) => true,
++            Why::Now(_) | Why::Trying | Why::Joins | Why::ExternalHold | Why::InUse(_) => true,
+             Why::Tried(_) | Why::Stops(_) => false,
+         }
+     }
+@@ -387,7 +476,7 @@ impl std::fmt::Display for Why {
+                 "a Wi-Fi card with the driver {driver} may stop for good with it"
+             ),
+             Why::Trying => f.write_str("the Wi-Fi card is being tried"),
+-            Why::Joins => f.write_str("the host joins a network, or is about to"),
++            Why::Joins | Why::ExternalHold => f.write_str("the host joins a network, or is about to"),
+             Why::Now(why) => f.write_str(why),
+         }
+     }
+@@ -431,17 +520,34 @@ enum Done {
+     After(After),
+ }
+ 
++/// Baseline captured before a trial starts so cancellation or failure still watches for dumps.
++#[derive(Clone)]
++struct TrialWatch {
++    card: Card,
++    station: Option<Interface>,
++    mhz: u32,
++    dumps: BTreeSet<OsString>,
++}
++
+ /// What the second thread is at.
+ struct Work {
+     seat: Seat,
+     /// Where it tries the card, None where it only asks whether that still works, and since when.
+     tries: Option<Spot>,
++    /// Pre-trial hardware context and dump baseline so cancelled/aborted trials keep fuse coverage.
++    watch: Option<TrialWatch>,
+     since: u64,
+     /// Its stream's other end goes with the thread.
+     ends: UnixStream,
++    /// Set to cancel an active trial on host Wi-Fi state transition.
++    cancel: Arc<AtomicBool>,
+     done: Receiver<Done>,
+ }
+ 
++fn iwlmvm_cooldown_blocks(for_join: bool, known: Option<Found>, can_recreate: bool) -> bool {
++    (for_join || known.is_none()) && !can_recreate
++}
++
+ /// What a card that gave the link up is asked by whether it still works: the card, the host's own
+ /// interface there, the channel's frequency, and what its crashes had left before.
+ struct Doubt {
+@@ -517,6 +623,9 @@ impl Next {
+ struct Service {
+     given: Given,
+     events: Option<Socket>,
++    manager: Option<Manager>,
++    state_locked: bool,
++    hop_budgets: BTreeMap<String, HopBudget>,
+     guests: Vec<Guest>,
+     radio: Option<InUse>,
+     work: Option<Work>,
+@@ -586,23 +695,34 @@ pub fn run(given: Given) -> io::Result<()> {
+     let events = kernel::events()
+         .inspect_err(|e| log::warn!("the host's Wi-Fi is not watched: {e}"))
+         .ok();
+-    let file = given
+-        .state
+-        .as_ref()
+-        .map(|s| std::fs::read_to_string(s.join(CARDS)));
+-    let memory = file.map_or_else(Memory::default, |f| {
+-        Memory::read(&f.unwrap_or_default(), &host::start())
+-    });
+-    // While the service runs. A second one, started by hand, leaves the first one's alone.
++    let manager = Manager::start()
++        .inspect_err(|e| log::warn!("NetworkManager watch: unavailable: {e}"))
++        .ok();
++    // Lock state directory before reading cards so two instances never race on permanent verdicts.
+     let _alone = given.state.as_deref().and_then(|state| {
+         let lock = std::fs::File::create(state.join("lock")).ok()?;
+         lock.try_lock().ok()?;
+         clean_up(given.card);
+         Some(lock)
+     });
++    let state_locked = _alone.is_some();
++    let (memory, state_ok) = match given.state.as_ref() {
++        None => (Memory::default(), true),
++        Some(s) => match std::fs::read_to_string(s.join(CARDS)) {
++            Ok(text) => (Memory::read(&text, &host::start()), true),
++            Err(e) if e.kind() == ErrorKind::NotFound => (Memory::default(), true),
++            Err(e) => {
++                log::warn!("what was found out about the Wi-Fi card is not kept: {e}");
++                (Memory::default(), false)
++            }
++        },
++    };
+     let mut service = Service {
+         given,
+         events,
++        manager,
++        state_locked: state_locked && state_ok,
++        hop_budgets: BTreeMap::new(),
+         guests: Vec::new(),
+         radio: None,
+         work: None,
+@@ -668,6 +788,7 @@ impl Service {
+                     self.work.as_ref().map_or(-1, |w| w.ends.as_raw_fd()),
+                     libc::POLLIN,
+                 ),
++                wait(self.manager.as_ref().map_or(-1, Manager::fd), libc::POLLIN),
+             ];
+             for guest in &self.guests {
+                 let writes = if guest.unread.is_empty() {
+@@ -683,7 +804,11 @@ impl Service {
+             let turn = turn.and_then(|r| r.radio.wait(self.now()));
+             let turn = turn.map_or(1000, |us| (us / 1000).saturating_add(1).min(1000));
+             let mut until = libc::c_int::try_from(turn).unwrap_or(1000);
+-            if self.guests.iter().any(|g| g.waits.is_some()) {
++            if self
++                .guests
++                .iter()
++                .any(|g| g.waits.is_some() || g.asks.is_some())
++            {
+                 until = until.min(WAITS_LOOKS);
+             }
+             // SAFETY: the list is live and of the length given.
+@@ -695,22 +820,30 @@ impl Service {
+                 }
+                 return Err(e);
+             }
++            let mgr_revents = waits.get(POLL_MANAGER).map_or(0, |w| w.revents);
+             let came: Vec<bool> = waits.iter().map(|w| w.revents != 0).collect();
+             let came = |n: usize| came.get(n).copied().unwrap_or(false);
+-            if came(0) {
++            if came(POLL_STOP) {
+                 return Ok(());
+             }
+-            let changed = came(2) && self.events();
++            let changed = came(POLL_EVENTS) && self.events();
++            if mgr_revents & (libc::POLLHUP | libc::POLLERR) != 0 {
++                log::warn!("NetworkManager watch: unavailable: wakeup closed");
++                self.manager = None;
++                self.handle_manager();
++            } else if came(POLL_MANAGER) {
++                self.handle_manager();
++            }
+             self.look(changed);
+-            if came(3) {
++            if came(POLL_PACKETS) {
+                 self.hear();
+             }
+             let guests = self.guests.len();
+-            if came(4) {
++            if came(POLL_WORK) {
+                 self.finish();
+             }
+             for n in 0..guests {
+-                if came(n.saturating_add(5)) {
++                if came(n.saturating_add(POLL_GUESTS)) {
+                     self.listen(n);
+                 }
+             }
+@@ -718,10 +851,11 @@ impl Service {
+             self.send_held();
+             self.leave_the_silent();
+             self.follow();
+-            if came(1) {
++            if came(POLL_LISTENER) {
+                 self.accept();
+             }
+             self.part();
++            self.say_can(None);
+             self.answer_the_late();
+             self.join_the_waiting();
+             self.settle_the_doubt();
+@@ -806,8 +940,8 @@ impl Service {
+             Order::Which => {
+                 // While a card is tried the kernel may be long about any question.
+                 if self.work.is_none() {
+-                    let place = self.place(Channels::ALL, false);
+-                    let of = |p: Place| plan(&p.card, &p.there);
++                    let place = self.place(Channels::ALL, false, false);
++                    let of = |(p, _): (Place, Seat)| plan(&p.card, &p.there);
+                     self.plan = place.map_or_else(|_| Plan::default(), of);
+                 }
+                 Report::May(self.plan)
+@@ -854,7 +988,14 @@ impl Service {
+ 
+     /// The place a guest that was told of `channels` has now, or would have were the link free. Where
+     /// `tries`, a card nobody tried is tried first: there is no place until that is done.
+-    fn place(&mut self, channels: Channels, tries: bool) -> Result<Place, Why> {
++    /// `for_join` distinguishes hardware recreation (subject to teardown cooldown) from capability
++    /// reporting (`--check`).
++    fn place(
++        &mut self,
++        channels: Channels,
++        tries: bool,
++        for_join: bool,
++    ) -> Result<(Place, Seat), Why> {
+         let asks = "the host's Wi-Fi can't be asked";
+         let mut wifi = Wifi::new().map_err(passing(asks))?;
+         let mut cards = wifi.cards().map_err(passing(asks))?;
+@@ -902,9 +1043,32 @@ impl Service {
+                 why = why.or(off);
+                 continue;
+             }
++            if tries && seat.driver == "iwlmvm" {
++                if self.given.state.is_some() && !self.state_locked {
++                    let says = "cannot lock state directory for iwlmvm coexistence";
++                    why = why.or(Why::Now(says.into()));
++                    continue;
++                }
++                if self
++                    .manager_holds_card(&here.card, &here.there, &seat.driver)
++                    .is_some()
++                {
++                    log::info!("holding iwlmvm coexistence until host Wi-Fi settles");
++                    why = why.or(Why::ExternalHold);
++                    continue;
++                }
++                if self
++                    .hop_budgets
++                    .get(&seat.name)
++                    .is_some_and(|b| iwlmvm_cooldown_blocks(for_join, known, b.can_recreate(now)))
++                {
++                    why = why.or(Why::Now("waiting for iwlmvm teardown cooldown".into()));
++                    continue;
++                }
++            }
+             match known {
+-                Some(Found::Can) => return Ok(here),
+-                None if !tries => return Ok(here),
++                Some(Found::Can) => return Ok((here, seat)),
++                None if !tries => return Ok((here, seat)),
+                 None if self.now() < self.tries => {
+                     let says = "it was tried a moment ago, and that came to nothing";
+                     why = why.or(Why::Now(says.into()));
+@@ -929,14 +1093,68 @@ impl Service {
+             mhz: here.mhz,
+             connections: connections(&here.card, &here.there),
+         };
+-        (self.memory).begins(&seat.name, &host::release(), &host::start());
+-        self.keep();
++        if !self
++            .memory
++            .begins(&seat.name, &host::release(), &host::start())
++        {
++            return Err(Why::Now(
++                "card history full of permanent exclusions".into(),
++            ));
++        }
++        if self.given.state.is_some() && seat.driver == "iwlmvm" {
++            if !self.keep_checked() {
++                self.memory.let_be(&seat.name);
++                return Err(Why::Now(
++                    "cannot persist card verdict state for iwlmvm".into(),
++                ));
++            }
++        } else {
++            self.keep();
++        }
++        let watch = TrialWatch {
++            card: here.card.clone(),
++            station: trial::station(&here.card, &here.there),
++            mhz: here.mhz,
++            dumps: seat.dumps(),
++        };
+         let packets = Arc::clone(&self.given.packets);
+         let of = seat.clone();
+-        self.start(seat, Some(spot), move || {
+-            Done::Tried(trial::run(&of, here, &packets))
+-        })
+-        .map_err(passing("no thread to try the card on"))
++        let failed = self.start(seat.clone(), Some(spot), Some(watch), move |cancel| {
++            Done::Tried(trial::run(&of, here, &packets, &cancel))
++        });
++        if let Err(e) = failed {
++            self.memory.let_be(&seat.name);
++            self.keep();
++            return Err(passing("no thread to try the card on")(e));
++        }
++        Ok(())
++    }
++
++    /// Records an immediate firmware dump fuse, or schedules a delayed check using `dumps`.
++    fn watch_dumps(
++        &mut self,
++        seat: Seat,
++        card: Card,
++        station: Option<Interface>,
++        mhz: u32,
++        dumps: BTreeSet<OsString>,
++    ) {
++        if !seat.dumps().is_subset(&dumps) {
++            log::warn!("the Wi-Fi card crashed with a VM's direct link: it gets none any more");
++            self.note(&seat, Found::Lost);
++            return;
++        }
++        let since = self.now();
++        let older = self.doubt.take();
++        self.doubt = Some(Doubt {
++            since,
++            open: Open { lost: false, dumps }
++                .with(&seat.name, older.map(|d| (d.seat.name, d.open))),
++            seat,
++            card,
++            station,
++            mhz,
++        });
+     }
+ 
+     /// Has the second thread find out about the card at `seat`. There is one at a time.
+@@ -944,10 +1162,13 @@ impl Service {
+         &mut self,
+         seat: Seat,
+         tries: Option<Spot>,
+-        find_out: impl FnOnce() -> Done + Send + 'static,
++        watch: Option<TrialWatch>,
++        find_out: impl FnOnce(Arc<AtomicBool>) -> Done + Send + 'static,
+     ) -> io::Result<()> {
+         let (ends, its) = UnixStream::pair()?;
+         let (tell, done) = sync_channel(1);
++        let cancel = Arc::new(AtomicBool::new(false));
++        let worker_cancel = Arc::clone(&cancel);
+         #[allow(
+             clippy::disallowed_types,
+             reason = "it calls no driver of a graphics card's"
+@@ -955,14 +1176,16 @@ impl Service {
+         std::thread::Builder::new()
+             .name("reims-vgpu.awdl-try".into())
+             .spawn(move || {
+-                let _ = tell.send(find_out());
++                let _ = tell.send(find_out(worker_cancel));
+                 drop(its);
+             })?;
+         self.work = Some(Work {
+             seat,
+             tries,
++            watch,
+             since: self.now(),
+             ends,
++            cancel,
+             done,
+         });
+         Ok(())
+@@ -975,6 +1198,8 @@ impl Service {
+         let mut nothing = None;
+         // Off channel 6 it may be the rules that keep the card from sending, which says nothing about
+         // the card: it is tried on another channel before anything is held against it.
++        let was_try = work.tries.is_some();
++        let trial_watch = work.watch;
+         let elsewhere = work.tries.filter(|at| at.mhz != MEETING[0].1);
+         match (work.done.recv(), elsewhere) {
+             (Ok(Done::Tried(Ok(Found::Silent))), Some(at)) => {
+@@ -1018,11 +1243,23 @@ impl Service {
+             // It ended with no word, as it broke.
+             (Err(_), _) => nothing = Some("the try broke off".into()),
+         }
++        if was_try && seat.driver == "iwlmvm" {
++            let now = self.now();
++            self.hop_budgets
++                .entry(seat.name.clone())
++                .or_default()
++                .on_teardown(now);
++        }
+         if nothing.is_some() {
+             self.tries = self.now().saturating_add(AGAIN);
+             self.memory.let_be(&seat.name);
+             self.keep();
+         }
++        if let Some(ctx) = trial_watch
++            && !self.known(&seat).is_some_and(Found::is_for_good)
++        {
++            self.watch_dumps(seat.clone(), ctx.card, ctx.station, ctx.mhz, ctx.dumps);
++        }
+         self.say_can(nothing.map(Why::Now));
+     }
+ 
+@@ -1076,20 +1313,31 @@ impl Service {
+ 
+     /// Writes down what is known of the cards.
+     fn keep(&self) {
++        let _ = self.keep_checked();
++    }
++
++    fn keep_checked(&self) -> bool {
+         let Some(state) = &self.given.state else {
+-            return;
++            return true;
+         };
+         // Whole or not at all, and on the disk before the card is touched.
+         let new = state.join("cards.new");
+         let written = std::fs::File::create(&new)
+             .and_then(|mut f| {
++                #[cfg(unix)]
++                {
++                    use std::os::unix::fs::PermissionsExt;
++                    f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
++                }
+                 f.write_all(self.memory.text().as_bytes())
+                     .and_then(|()| f.sync_all())
+             })
+             .and_then(|()| std::fs::rename(&new, state.join(CARDS)));
+         if let Err(e) = written {
+             log::warn!("what was found out about the Wi-Fi card is not kept: {e}");
++            return false;
+         }
++        true
+     }
+ 
+     /// Whether the card can carry the link, and [`check::Says::lines`] for the host's user. None while
+@@ -1102,7 +1350,7 @@ impl Service {
+         } else if self.work.is_some() {
+             Err(Why::Trying)
+         } else {
+-            self.place(Channels::ALL, true).map(drop)
++            self.place(Channels::ALL, true, false).map(drop)
+         };
+         let only = self.given.card;
+         let asked = |service: &mut Service| {
+@@ -1128,6 +1376,19 @@ impl Service {
+                 }
+                 Err(why) => why,
+             },
++            Err(Why::ExternalHold | Why::Joins)
++                if self.has_verified_eligible_card() =>
++            {
++                match asked(self) {
++                    Ok(said) => return Some((said.lines(), said.can)),
++                    Err(why) => why,
++                }
++            }
++            Err(Why::ExternalHold)
++                if self.manager.as_ref().is_some_and(Manager::is_connected) =>
++            {
++                return None;
++            }
+             Err(Why::Trying) => return None,
+             Err(why) => why,
+         };
+@@ -1237,6 +1498,24 @@ impl Service {
+         let Some(card) = self.doubt.as_ref().and_then(of) else {
+             return;
+         };
++        // Always check delayed crash dumps even if an external NM hold remains active.
++        if let Some(doubt) = self.doubt.as_ref()
++            && !doubt.seat.dumps().is_subset(&doubt.open.dumps)
++        {
++            let doubt = self.doubt.take();
++            if let Some(doubt) = doubt {
++                log::warn!("the Wi-Fi card crashed with a VM's direct link: it gets none any more");
++                self.note(&doubt.seat, Found::Lost);
++                if self
++                    .radio
++                    .as_ref()
++                    .is_some_and(|used| used.card.number == card)
++                {
++                    self.let_go("the card stopped it");
++                }
++            }
++            return;
++        }
+         if self.work.is_some() || self.joins_on(card) {
+             return;
+         }
+@@ -1264,10 +1543,27 @@ impl Service {
+         }
+     }
+ 
++    fn finish_recovery_start(&mut self, seat: Seat, watch: TrialWatch, started: io::Result<()>) {
++        if let Err(e) = started {
++            log::warn!("the Wi-Fi card isn't asked whether it still works: {e}");
++            self.watch_dumps(seat, watch.card, watch.station, watch.mhz, watch.dumps);
++        }
++    }
++
+     /// Has the second thread ask a card that gave the link up whether it still works.
+     fn ask_after(&mut self, doubt: Doubt) {
++        if self.manager_holds_card(&doubt.card, &doubt.station.iter().cloned().collect::<Vec<_>>(), &doubt.seat.driver).is_some() {
++            self.doubt = Some(doubt);
++            return;
++        }
+         let seat = doubt.seat.clone();
+-        let ask = move || {
++        let watch = TrialWatch {
++            card: doubt.card.clone(),
++            station: doubt.station.clone(),
++            mhz: doubt.mhz,
++            dumps: doubt.open.dumps.clone(),
++        };
++        let ask = move |cancel: Arc<AtomicBool>| {
+             let Doubt {
+                 seat,
+                 card,
+@@ -1276,16 +1572,15 @@ impl Service {
+                 open,
+                 ..
+             } = doubt;
+-            let after = trial::after(&seat, &card, station.as_ref(), mhz);
++            let after = trial::after(&seat, &card, station.as_ref(), mhz, &cancel);
+             let crashed = !seat.dumps().is_subset(&open.dumps);
+             Done::After(match after {
+                 After::Works | After::Unknown | After::Down if crashed => After::Again,
+                 after => after,
+             })
+         };
+-        if let Err(e) = self.start(seat, None, ask) {
+-            log::warn!("the Wi-Fi card isn't asked whether it still works: {e}");
+-        }
++        let started = self.start(seat.clone(), None, Some(watch.clone()), ask);
++        self.finish_recovery_start(seat, watch, started);
+     }
+ 
+     /// Gives the guest numbered `n` the radio, where there is one and no other guest has it. None where
+@@ -1309,7 +1604,8 @@ impl Service {
+             self.say_no("its address is not one for a VM's");
+             return Some(Report::Refused);
+         }
+-        let made = self.place(channels, true).and_then(|place| {
++        let made: Result<(InUse, u8, Option<u8>), Why> = (|| {
++            let (place, seat) = self.place(channels, true, true)?;
+             if self.joins_on(place.card.number) {
+                 return Err(Why::Joins);
+             }
+@@ -1322,16 +1618,78 @@ impl Service {
+             } else {
+                 Vec::new()
+             };
+-            let seat = Seat::of(card.number);
+-            let dumps = seat.as_ref().map(Seat::dumps).unwrap_or_default();
++            let is_iwlmvm = seat.driver == "iwlmvm";
++            if is_iwlmvm
++                && let Some(mgr) = &self.manager
++            {
++                for i in place
++                    .there
++                    .iter()
++                    .filter(|i| i.card == card.number && i.kind == card::STATION)
++                {
++                    let _ = mgr.take_teardown(&i.name);
++                }
++                if self
++                    .manager_holds_card(&card, &place.there, "iwlmvm")
++                    .is_some()
++                {
++                    log::info!("holding iwlmvm coexistence until host Wi-Fi settles");
++                    return Err(Why::ExternalHold);
++                }
++            }
++            let dumps = seat.dumps();
+             let now = self.now();
+             if !self.joins.may(now) {
+                 return Err(Why::Now("it is asked for too often".into()));
+             }
+             let its = own(&card, &place.there).map(|(channel, _)| channel);
+-            let radio = Radio::make(place, address, &self.given.packets, now);
+-            let mut radio =
+-                radio.map_err(passing("the Wi-Fi card doesn't take the direct link"))?;
++            let mut radio = match Radio::make(place, address, &self.given.packets, now) {
++                Ok(radio) => radio,
++                Err(e) => {
++                    if is_iwlmvm {
++                        self.hop_budgets
++                            .entry(seat.name.clone())
++                            .or_default()
++                            .on_teardown(now);
++                    }
++                    self.watch_dumps(seat, card, station, mhz, dumps);
++                    return Err(passing("the Wi-Fi card doesn't take the direct link")(e));
++                }
++            };
++            if is_iwlmvm
++                && let Some(mgr) = &self.manager
++            {
++                let bad = match radio.there() {
++                    Err(_) => true,
++                    Ok(there_after) => {
++                        let torn_during_make = there_after
++                            .iter()
++                            .filter(|i| i.card == card.number && i.kind == card::STATION)
++                            .any(|i| mgr.take_teardown(&i.name));
++                        torn_during_make
++                            || mgr.global_teardown()
++                            || self
++                                .manager_holds_card(&card, &there_after, "iwlmvm")
++                                .is_some()
++                    }
++                };
++                if bad {
++                    radio.end();
++                    self.hop_budgets
++                        .entry(seat.name.clone())
++                        .or_default()
++                        .on_teardown(now);
++                    self.watch_dumps(seat, card, station, mhz, dumps);
++                    return Err(Why::ExternalHold);
++                }
++            }
++            if is_iwlmvm {
++                self.hop_budgets
++                    .entry(seat.name.clone())
++                    .or_default()
++                    .on_created(now);
++            }
++            let seat = Some(seat);
+             radio.look_around();
+             let mut follow = Follow::new(channel);
+             follow.own(its);
+@@ -1342,7 +1700,7 @@ impl Service {
+                 station,
+                 mhz,
+                 lost: false,
+-                dumps,
++                dumps: Some(dumps),
+                 channels,
+                 around: now,
+                 may,
+@@ -1361,7 +1719,7 @@ impl Service {
+                 presence: Came::default(),
+             };
+             Ok((used, channel, wide))
+-        });
++        })();
+         match made {
+             Ok((radio, channel, wide)) => {
+                 self.no.clear();
+@@ -1380,6 +1738,10 @@ impl Service {
+                     slots: Slots::ALL,
+                 }))
+             }
++            Err(Why::ExternalHold) => {
++                // Return Busy immediately without re-querying netlink (481482c QEMU 5 s timeout).
++                Some(Report::Busy)
++            }
+             Err(Why::Joins) if self.now().saturating_sub(since) < WAITS => {
+                 if let Some(guest) = self.guests.get_mut(n) {
+                     guest.waits = Some((since, address, channels));
+@@ -1490,33 +1852,65 @@ impl Service {
+         let went = self.go(to);
+         let Some(used) = &mut self.radio else { return };
+         match went {
+-            Some(true) => {
++            GoResult::Moved => {
+                 log::info!(
+                     "the direct link goes to channel {channel}, where its node is in {there} of 16 \
+                      slots, from channel {from}, where it is in {here}"
+                 );
+                 used.follow.moved(channel, now);
+             }
++            GoResult::Deferred => {}
+             // Not there again.
+-            Some(false) => {
++            GoResult::Refused => {
+                 used.may.retain(|(c, _)| *c != channel);
+                 used.planned.retain(|(c, _)| *c != channel);
+                 used.card.leave_out(to.1);
+             }
+-            None => self.look(true),
++            GoResult::Failed => self.look(true),
+         }
+     }
+ 
+     /// Has the radio go to the channel `to`, by its number and frequency, and tells the guest.
+-    /// Whether it did, None where it is on no channel now.
+-    fn go(&mut self, to: (u8, u32)) -> Option<bool> {
++    fn go(&mut self, to: (u8, u32)) -> GoResult {
+         let now = self.now();
+-        let used = self.radio.as_mut()?;
+-        let (went, lost) = used
++        let Some(used) = self.radio.as_mut() else {
++            return GoResult::Failed;
++        };
++        let iwlmvm_seat = used
++            .seat
++            .as_ref()
++            .filter(|s| s.driver == "iwlmvm")
++            .map(|s| s.name.clone());
++        if let Some(name) = &iwlmvm_seat
++            && !self
++                .hop_budgets
++                .entry(name.clone())
++                .or_default()
++                .can_switch(now)
++        {
++            return GoResult::Deferred;
++        }
++        let Ok((went, lost)) = used
+             .radio
+             .go(to, now)
+             .inspect_err(|e| log::warn!("the direct link is on no channel: {e}"))
+-            .ok()?;
++        else {
++            if let Some(name) = &iwlmvm_seat {
++                self.hop_budgets
++                    .entry(name.clone())
++                    .or_default()
++                    .on_failed_or_rollback(now);
++            }
++            return GoResult::Failed;
++        };
++        if let Some(name) = &iwlmvm_seat {
++            let budget = self.hop_budgets.entry(name.clone()).or_default();
++            if went {
++                budget.on_switched(now);
++            } else {
++                budget.on_failed_or_rollback(now);
++            }
++        }
+         let numbers = lost.iter().filter_map(|f| f.number);
+         let sent = |number| Report::Sent {
+             number,
+@@ -1536,7 +1930,11 @@ impl Service {
+                 guest.write(&report.bytes());
+             }
+         }
+-        Some(went)
++        if went {
++            GoResult::Moved
++        } else {
++            GoResult::Refused
++        }
+     }
+ 
+     /// Has the link leave a channel on which none of its frames go out, for one the card has a place
+@@ -1568,7 +1966,7 @@ impl Service {
+         let to = place(&used.card, &there, used.channels);
+         let to = to.ok().filter(|_| used.channels.moves());
+         if let Some(to) = to
+-            && self.go(to) == Some(true)
++            && self.go(to) == GoResult::Moved
+             && let Some(used) = &mut self.radio
+         {
+             let (channel, mhz) = to;
+@@ -1829,6 +2227,10 @@ impl Service {
+     fn stop_searches(&mut self) {
+         let now = self.now();
+         let Some(used) = &mut self.radio else { return };
++        // On iwlmvm coexistence, never abort host scans needed for roaming/reconnection.
++        if used.seat.as_ref().is_some_and(|s| s.driver == "iwlmvm") {
++            return;
++        }
+         if now.saturating_sub(used.searched) < SEARCHES {
+             return;
+         }
+@@ -1933,6 +2335,11 @@ impl Service {
+         }
+         let (stands, crashed) = (radio.stands(now), used.crashed());
+         let number = used.card.number;
++        let driver = used
++            .seat
++            .as_ref()
++            .map(|s| s.driver.clone())
++            .unwrap_or_default();
+         let next = Next::of(crashed, stands, || self.joins_on(number));
+         if next == Next::LeavesTheCard {
+             log::warn!("the Wi-Fi card crashed with a VM's direct link: it gets none any more");
+@@ -1943,6 +2350,19 @@ impl Service {
+             self.leave_for_a_join();
+             return;
+         }
++        if driver == "iwlmvm" {
++            let there = self.radio.as_mut().and_then(|u| u.radio.there().ok());
++            let card_copy = self.radio.as_ref().map(|u| u.card.clone());
++            let hold_reason = match (card_copy, there) {
++                (Some(card), Some(there)) => self.manager_holds_card(&card, &there, &driver),
++                _ => Some("cannot read host interfaces for iwlmvm".into()),
++            };
++            if hold_reason.is_some() {
++                log::info!("withdrawing iwlmvm direct link until host Wi-Fi settles");
++                self.leave_for_a_join();
++                return;
++            }
++        }
+         let Some(used) = &mut self.radio else { return };
+         let Next::Ends(why) = next else {
+             let there = used.radio.there().unwrap_or_default();
+@@ -1954,15 +2374,17 @@ impl Service {
+             self.look_beside();
+             return;
+         };
+-        let dumps = std::mem::take(&mut used.dumps);
++        let dumps = used.dumps.take().unwrap_or_default();
+         let used = self.let_go(&why.to_string());
+         // A card that stopped by itself may have stopped altogether.
+         let Some((seat, card, station, mhz)) = used else {
+             return;
+         };
++        let older = self.doubt.take();
+         self.ask_after(Doubt {
+             since: now,
+-            open: Open { lost: true, dumps },
++            open: Open { lost: true, dumps }
++                .with(&seat.name, older.map(|d| (d.seat.name, d.open))),
+             seat,
+             card,
+             station,
+@@ -1978,7 +2400,7 @@ impl Service {
+         let Some(used) = &mut self.radio else { return };
+         let open = Open {
+             lost: used.lost,
+-            dumps: std::mem::take(&mut used.dumps),
++            dumps: used.dumps.take().unwrap_or_default(),
+         };
+         let why = "the host joins a network, or is about to";
+         let left = self.let_go(why);
+@@ -2016,7 +2438,16 @@ impl Service {
+ 
+     /// Gives the card back, and says what to ask it by.
+     fn give_back(&mut self, why: &str) -> Option<(Seat, Card, Option<Interface>, u32)> {
++        let now = self.now();
+         let used = self.radio.take()?;
++        if let Some(seat) = &used.seat
++            && seat.driver == "iwlmvm"
++        {
++            self.hop_budgets
++                .entry(seat.name.clone())
++                .or_default()
++                .on_teardown(now);
++        }
+         let sessions = used.radio.sessions;
+         used.radio.end();
+         log::info!("the Wi-Fi card is the host's alone again: {why}");
+@@ -2037,7 +2468,151 @@ impl Service {
+         if used.stopped > 0 {
+             log::info!("the host's searches stopped: {}", used.stopped);
+         }
+-        Some((used.seat?, used.card, used.station, used.mhz))
++        let seat = used.seat?;
++        if let Some(dumps) = used.dumps
++            && !self.known(&seat).is_some_and(Found::is_for_good)
++        {
++            self.watch_dumps(
++                seat.clone(),
++                used.card.clone(),
++                used.station.clone(),
++                used.mhz,
++                dumps,
++            );
++        }
++        Some((seat, used.card, used.station, used.mhz))
++    }
++
++    fn has_verified_eligible_card(&self) -> bool {
++        let Ok(mut wifi) = Wifi::new() else {
++            return false;
++        };
++        let (Ok(cards), Ok(there)) = (wifi.cards(), wifi.interfaces()) else {
++            return false;
++        };
++        cards
++            .into_iter()
++            .filter(|c| self.given.card.is_none_or(|n| n == c.number))
++            .filter(|c| place(c, &there, Channels::ALL).is_ok())
++            .filter_map(|c| Seat::of(c.number))
++            .any(|seat| !shown::stops(&seat.driver) && self.known(&seat) == Some(Found::Can))
++    }
++
++    fn manager_holds_card(
++        &self,
++        card: &Card,
++        there: &[Interface],
++        driver: &str,
++    ) -> Option<String> {
++        if driver != "iwlmvm" {
++            return None;
++        }
++        let Some(mgr) = &self.manager else {
++            return Some("NetworkManager D-Bus monitor unavailable".into());
++        };
++        if !mgr.is_connected() {
++            return Some("NetworkManager D-Bus disconnected".into());
++        }
++        let at = now();
++        let stations: Vec<&Interface> = there
++            .iter()
++            .filter(|i| i.card == card.number && i.kind == card::STATION)
++            .collect();
++        if stations.is_empty() {
++            return Some("no host station interface verified".into());
++        }
++        for iface in stations {
++            if mgr.holds(&iface.name, at) {
++                return Some(mgr.summary(&iface.name));
++            }
++            if !host::operstate_up(&iface.name) {
++                return Some(format!("{} operstate is not up", iface.name));
++            }
++        }
++        None
++    }
++
++    fn handle_manager(&mut self) {
++        if let Some(mgr) = &self.manager {
++            mgr.drain_wakeup();
++        }
++        let _ = self.events();
++        if let Some(work) = &self.work
++            && work.seat.driver == "iwlmvm"
++        {
++            let there = Wifi::new()
++                .and_then(|mut w| w.interfaces())
++                .ok();
++            let card_num = work
++                .tries
++                .as_ref()
++                .map(|s| s.card)
++                .or_else(|| work.seat.number());
++            let should_cancel = match (&self.manager, there, card_num) {
++                (None, _, _) => true,
++                (Some(mgr), Some(there), Some(n)) => {
++                    let torn = there
++                        .iter()
++                        .filter(|i| i.card == n && i.kind == card::STATION)
++                        .any(|i| mgr.take_teardown(&i.name))
++                        || mgr.global_teardown();
++                    let mut c = Card::default();
++                    c.number = n;
++                    torn || self.manager_holds_card(&c, &there, "iwlmvm").is_some()
++                }
++                _ => true,
++            };
++            if should_cancel {
++                log::info!("NetworkManager watch: cancelling active iwlmvm trial");
++                work.cancel.store(true, Ordering::Release);
++            }
++        }
++        let is_iwlmvm = self
++            .radio
++            .as_ref()
++            .and_then(|u| u.seat.as_ref())
++            .is_some_and(|s| s.driver == "iwlmvm");
++        if is_iwlmvm {
++            let (card, there_opt) = match self.radio.as_mut() {
++                Some(used) => (used.card.clone(), used.radio.there().ok()),
++                None => return,
++            };
++            let Some(there) = there_opt else {
++                log::info!("NetworkManager pre-teardown for iwlmvm: cannot read host interfaces");
++                self.leave_for_a_join();
++                return;
++            };
++            let stations: Vec<String> = there
++                .iter()
++                .filter(|i| i.card == card.number && i.kind == card::STATION)
++                .map(|i| i.name.clone())
++                .collect();
++            let mut teardown = false;
++            if let Some(mgr) = &self.manager {
++                for name in &stations {
++                    teardown |= mgr.take_teardown(name);
++                }
++                if stations.is_empty() {
++                    teardown |= mgr.global_teardown();
++                }
++            }
++            let held = self.manager_holds_card(&card, &there, "iwlmvm");
++            if teardown || held.is_some() {
++                log::info!("NetworkManager pre-teardown for iwlmvm triggered");
++                self.leave_for_a_join();
++            }
++        } else if self.radio.is_none() && self.work.is_none() {
++            let there = Wifi::new()
++                .and_then(|mut w| w.interfaces())
++                .unwrap_or_default();
++            if let Some(mgr) = &self.manager {
++                for i in there.iter().filter(|i| i.kind == card::STATION) {
++                    if Seat::of(i.card).is_some_and(|s| s.driver == "iwlmvm") {
++                        let _ = mgr.take_teardown(&i.name);
++                    }
++                }
++            }
++        }
+     }
+ }
+ 
+@@ -2096,6 +2671,9 @@ mod tests {
+                 ends: false,
+             },
+             events: None,
++            manager: None,
++            state_locked: false,
++            hop_budgets: BTreeMap::new(),
+             guests: vec![Guest {
+                 stream: ours,
+                 inbox: Inbox::default(),
+@@ -2136,8 +2714,10 @@ mod tests {
+                 mhz,
+                 connections: Vec::new(),
+             }),
++            watch: None,
+             since: 0,
+             ends,
++            cancel: Arc::new(AtomicBool::new(false)),
+             done,
+         });
+         tell
+@@ -2181,7 +2761,7 @@ mod tests {
+             station: None,
+             mhz: 2437,
+             lost: false,
+-            dumps: BTreeSet::new(),
++            dumps: Some(BTreeSet::new()),
+             channels: Channels::default(),
+             around: 0,
+             may: Vec::new(),
+@@ -2352,4 +2932,286 @@ mod tests {
+         }
+         assert!(none().or(stops.clone()) == *stops && !stops.may_pass());
+     }
++
++    #[test]
++    fn mcc_hop_budget_enforces_dwell_interval_rolling_cap_and_cooldowns() {
++        let mut b = HopBudget::default();
++        b.on_created(1_000_000);
++        assert!(!b.can_switch(15_999_999));
++        assert!(b.can_switch(16_000_000));
++        b.on_switched(16_000_000);
++        assert!(!b.can_switch(30_999_999));
++        assert!(b.can_switch(31_000_000));
++        b.on_switched(31_000_000);
++        assert!(b.can_switch(46_000_000));
++        b.on_switched(46_000_000);
++        // 3 switches within rolling 60s window.
++        assert!(!b.can_switch(61_000_000));
++        // After oldest switch ages past 60s (16s + 60s = 76s).
++        assert!(b.can_switch(76_000_000));
++        b.on_failed_or_rollback(76_000_000);
++        assert!(!b.can_switch(135_999_999));
++        assert!(b.can_switch(136_000_000));
++        b.on_teardown(200_000_000);
++        assert!(!b.can_recreate(209_999_999));
++        assert!(b.can_recreate(210_000_000));
++    }
++
++    #[test]
++    fn iwlmvm_first_good_trial_does_not_block_capability_check_but_keeps_join_cooldown() {
++        let (mut service, _guest, _card) = service();
++        let seat = Seat::made_up("iwlmvm");
++        assert!(service.known(&seat).is_none());
++        let (tell, done) = sync_channel(1);
++        let (ends, _) = UnixStream::pair().unwrap();
++        service.work = Some(Work {
++            seat: seat.clone(),
++            tries: Some(Spot {
++                card: 0,
++                channel: 6,
++                mhz: 2437,
++                connections: Vec::new(),
++            }),
++            watch: None,
++            since: 0,
++            ends,
++            cancel: Arc::new(AtomicBool::new(false)),
++            done,
++        });
++        assert!(tell.send(Done::Tried(Ok(Found::Can))).is_ok());
++        service.finish();
++        let known = service.known(&seat);
++        assert_eq!(known, Some(Found::Can));
++        let now = service.now();
++        let can_recreate = service
++            .hop_budgets
++            .get(&seat.name)
++            .is_some_and(|b| b.can_recreate(now));
++        assert!(!can_recreate);
++        assert!(!iwlmvm_cooldown_blocks(false, known, can_recreate));
++        assert!(iwlmvm_cooldown_blocks(true, known, can_recreate));
++        assert!(iwlmvm_cooldown_blocks(false, None, can_recreate));
++    }
++
++    #[test]
++    fn cancelled_trial_keeps_dump_baseline_and_merges_older_doubt() {
++        let (mut service, _guest, _card) = service();
++        let seat = Seat::made_up("iwlmvm");
++        service.doubt = Some(Doubt {
++            since: 0,
++            open: Open {
++                lost: true,
++                dumps: BTreeSet::from([OsString::from("older-dump")]),
++            },
++            seat: seat.clone(),
++            card: Card::default(),
++            station: None,
++            mhz: 2437,
++        });
++        let (tell, done) = sync_channel(1);
++        let (ends, _) = UnixStream::pair().unwrap();
++        let baseline = BTreeSet::from([OsString::from("older-dump"), OsString::from("new-dump")]);
++        service.work = Some(Work {
++            seat: seat.clone(),
++            tries: Some(Spot {
++                card: 0,
++                channel: 6,
++                mhz: 2437,
++                connections: Vec::new(),
++            }),
++            watch: Some(TrialWatch {
++                card: Card::default(),
++                station: None,
++                mhz: 2437,
++                dumps: baseline,
++            }),
++            since: 0,
++            ends,
++            cancel: Arc::new(AtomicBool::new(true)),
++            done,
++        });
++        assert!(
++            tell.send(Done::Tried(Err("cancelled for host Wi-Fi state change".into())))
++                .is_ok()
++        );
++        service.finish();
++        let doubt = service.doubt.as_ref().expect("delayed dump watch retained");
++        assert_eq!(doubt.seat.name, seat.name);
++        assert_eq!(
++            doubt.open.dumps,
++            BTreeSet::from([OsString::from("older-dump")])
++        );
++        assert!(doubt.open.lost);
++    }
++
++    #[test]
++    fn successful_trial_schedules_delayed_dump_watch() {
++        let (mut service, _guest, _card) = service();
++        let seat = Seat::made_up("iwlmvm");
++        let (tell, done) = sync_channel(1);
++        let (ends, _) = UnixStream::pair().unwrap();
++        let baseline = BTreeSet::from([OsString::from("base")]);
++        service.work = Some(Work {
++            seat: seat.clone(),
++            tries: Some(Spot {
++                card: 0,
++                channel: 6,
++                mhz: 2437,
++                connections: Vec::new(),
++            }),
++            watch: Some(TrialWatch {
++                card: Card::default(),
++                station: None,
++                mhz: 2437,
++                dumps: baseline.clone(),
++            }),
++            since: 0,
++            ends,
++            cancel: Arc::new(AtomicBool::new(false)),
++            done,
++        });
++        assert!(tell.send(Done::Tried(Ok(Found::Can))).is_ok());
++        service.finish();
++        assert_eq!(service.known(&seat), Some(Found::Can));
++        let doubt = service.doubt.as_ref().expect("delayed dump watch retained");
++        assert_eq!(doubt.seat.name, seat.name);
++        assert_eq!(doubt.open.dumps, baseline);
++        assert!(!doubt.open.lost);
++    }
++
++    #[test]
++    fn ordinary_guest_departure_preserves_dump_baseline_in_doubt() {
++        let (mut service, _guest, _card) = service();
++        let seat = Seat::made_up("iwlmvm");
++        service.doubt = Some(Doubt {
++            since: 0,
++            open: Open {
++                lost: true,
++                dumps: BTreeSet::from([OsString::from("older")]),
++            },
++            seat: seat.clone(),
++            card: Card::default(),
++            station: None,
++            mhz: 2437,
++        });
++        service.radio = Some(InUse {
++            radio: Radio::made_up(OWN, NODE),
++            card: Card::default(),
++            seat: Some(seat.clone()),
++            station: None,
++            mhz: 2437,
++            lost: false,
++            dumps: Some(BTreeSet::from([
++                OsString::from("older"),
++                OsString::from("newer"),
++            ])),
++            channels: Channels::default(),
++            around: 0,
++            may: Vec::new(),
++            planned: Vec::new(),
++            first: 2437,
++            follow: Follow::new(6),
++            flow: Flow::default(),
++            searches: Searches::default(),
++            heard_of: None,
++            searched: 0,
++            stopped: 0,
++            sent: Sent::default(),
++            came: Came::default(),
++            presence: Came::default(),
++        });
++        if let Some(guest) = service.guests.get_mut(0) {
++            guest.has_radio = true;
++            guest.gone = true;
++        }
++        service.part();
++        assert!(service.radio.is_none());
++        let doubt = service.doubt.as_ref().expect("doubt kept on guest departure");
++        assert_eq!(doubt.seat.name, seat.name);
++        assert_eq!(doubt.open.dumps, BTreeSet::from([OsString::from("older")]));
++        assert!(doubt.open.lost);
++    }
++
++    #[test]
++    fn recovery_after_works_or_unknown_retains_dump_baseline_in_doubt() {
++        for outcome in [After::Works, After::Unknown] {
++            let (mut service, _guest, _card) = service();
++            let seat = Seat::made_up("iwlmvm");
++            let (tell, done) = sync_channel(1);
++            let (ends, _) = UnixStream::pair().unwrap();
++            let baseline = BTreeSet::from([OsString::from("base")]);
++            service.work = Some(Work {
++                seat: seat.clone(),
++                tries: None,
++                watch: Some(TrialWatch {
++                    card: Card::default(),
++                    station: None,
++                    mhz: 2437,
++                    dumps: baseline.clone(),
++                }),
++                since: 0,
++                ends,
++                cancel: Arc::new(AtomicBool::new(false)),
++                done,
++            });
++            assert!(tell.send(Done::After(outcome)).is_ok());
++            service.finish();
++            let doubt = service
++                .doubt
++                .as_ref()
++                .expect("delayed dump watch retained after recovery check");
++            assert_eq!(doubt.seat.name, seat.name);
++            assert_eq!(doubt.open.dumps, baseline);
++            assert!(!doubt.open.lost);
++        }
++    }
++
++    #[test]
++    fn recovery_start_failure_retains_dump_baseline_in_doubt() {
++        let (mut svc, _guest, _card) = service();
++        let seat = Seat::made_up("iwlmvm");
++        svc.doubt = Some(Doubt {
++            since: 0,
++            open: Open {
++                lost: true,
++                dumps: BTreeSet::from([OsString::from("older")]),
++            },
++            seat: seat.clone(),
++            card: Card::default(),
++            station: None,
++            mhz: 2437,
++        });
++        let watch = TrialWatch {
++            card: Card::default(),
++            station: None,
++            mhz: 2437,
++            dumps: BTreeSet::from([OsString::from("older"), OsString::from("newer")]),
++        };
++        svc.finish_recovery_start(
++            seat.clone(),
++            watch,
++            Err(io::Error::other("spawn failed")),
++        );
++        let doubt = svc
++            .doubt
++            .as_ref()
++            .expect("doubt retained after recovery start failure");
++        assert_eq!(doubt.open.dumps, BTreeSet::from([OsString::from("older")]));
++        assert!(doubt.open.lost);
++
++        let (mut fresh, _guest2, _card2) = service();
++        let watch2 = TrialWatch {
++            card: Card::default(),
++            station: None,
++            mhz: 2437,
++            dumps: BTreeSet::from([OsString::from("base")]),
++        };
++        fresh.finish_recovery_start(seat, watch2, Err(io::Error::other("spawn failed")));
++        let doubt2 = fresh
++            .doubt
++            .as_ref()
++            .expect("fresh doubt created after recovery start failure");
++        assert_eq!(doubt2.open.dumps, BTreeSet::from([OsString::from("base")]));
++        assert!(!doubt2.open.lost);
++    }
+ }
+diff --git a/crates/reims-vgpu-awdl-radio/src/shown.rs b/crates/reims-vgpu-awdl-radio/src/shown.rs
+index 39fa8a2..050b24b 100644
+--- a/crates/reims-vgpu-awdl-radio/src/shown.rs
++++ b/crates/reims-vgpu-awdl-radio/src/shown.rs
+@@ -9,18 +9,12 @@
+ //! A run holds for the bands the connection was on: that Intel card stopped beside one on 6 GHz. And it
+ //! holds for a connection alone, not for a hotspot of the computer's.
+ //!
+-//! No real card's driver is in (`SHOWN`). `iwlmvm` was near it, by one run on one card, an Intel AX200
+-//! (firmware 77.563a6e92.0, Linux 7.3.8), which was connected all the while (measured): beside a
+-//! network of 80 MHz on channel 149, and beside ones of 20 MHz on channels 1, 153 and 6, in 6 of 6
+-//! tries of the card, 28 starts of the link and 48 moves of it between channels, 259 s together. The
+-//! connection never went, and was silent for no half second. The run says nothing of
+-//! - a connection that comes up while the link is on the card: each was there before it. A computer
+-//!   that is connected goes from one access point of its network to another by itself, and nothing
+-//!   tells of that before it begins, so the link would be beside its beginning ([`crate::joins`]). A
+-//!   driver that is to come in is shown to stand that too;
+-//! - another card of this driver, or other firmware;
+-//! - a wide network on channels 36 to 48 or on 2.4 GHz;
+-//! - a transfer: no other node was there to answer on the link.
++//! `iwlmvm` is enabled experimentally on 2.4 and 5 GHz (excluding Intel Wi-Fi 7 cards via
++//! `WIFI_7`) paired with the NetworkManager D-Bus pre-teardown monitor (`crate::manager`),
++//! MCC hop-rate budgets, and the permanent `devcoredump` / `After::Hung` fuse. It was previously
++//! measured on an Intel AX200 (firmware 77.563a6e92.0, Linux 7.3.8) beside 80 MHz on channel 149
++//! and 20 MHz on channels 1, 153 and 6 (28 starts, 48 moves, 259 s). Wide lower-5-GHz DFS channels,
++//! joins beside the link, and peer transfers on AX210 must be validated live before release.
+ //!
+ //! Intel's Wi-Fi 7 cards aren't told as `iwlmvm`'s where it has one (`WIFI_7`).
+ //!
+@@ -68,6 +62,11 @@ const SHOWN: &[(&str, &[Band], &str)] = &[
+         EVERY,
+         "the kernel's made-up card: tools/hwsim-guest.sh, case 9",
+     ),
++    (
++        "iwlmvm",
++        &[Band::Two, Band::Five],
++        "Intel iwlmvm 2.4/5 GHz coexistence with NetworkManager pre-teardown monitoring",
++    ),
+     #[cfg(test)]
+     (
+         tests::SOME,
+@@ -169,11 +168,12 @@ pub(crate) mod tests {
+     #[test]
+     fn the_drivers_shown_are_those_of_a_run_on_the_bands_of_its_connections() {
+         assert!(on_every_band("mac80211_hwsim"));
++        assert_eq!(bands("iwlmvm"), [Band::Two, Band::Five]);
++        assert!(!on_every_band("iwlmvm"));
+         assert_eq!(bands(SOME), [Band::Two, Band::Five]);
+         assert!(!on_every_band(SOME));
+-        // No real card's: none was shown to stand a join beside the link.
+-        assert_eq!(SHOWN.len(), 2);
+-        for driver in ["iwlmvm", "iwlmld", "iwldvm", "iwlwifi", "ath11k_pci", ""] {
++        assert_eq!(SHOWN.len(), 3);
++        for driver in ["iwlmld", "iwldvm", "iwlwifi", "ath11k_pci", ""] {
+             assert!(bands(driver).is_empty(), "{driver}");
+         }
+     }
+diff --git a/crates/reims-vgpu-awdl-radio/src/trial.rs b/crates/reims-vgpu-awdl-radio/src/trial.rs
+index 1549b32..6fb8fb1 100644
+--- a/crates/reims-vgpu-awdl-radio/src/trial.rs
++++ b/crates/reims-vgpu-awdl-radio/src/trial.rs
+@@ -13,6 +13,7 @@
+ //! only while the computer uses it for nothing.
+ 
+ use std::io;
++use std::sync::atomic::{AtomicBool, Ordering};
+ use std::thread::sleep;
+ use std::time::Duration;
+ 
+@@ -67,14 +68,29 @@ pub fn station(card: &Card, there: &[Interface]) -> Option<Interface> {
+ 
+ /// Asks the card at `seat` whether it still works, by a scan of the channel at `mhz` on the host's
+ /// `station`, whose results no one reads. It waits for a card that is starting again.
+-pub fn after(seat: &Seat, card: &Card, station: Option<&Interface>, mhz: u32) -> After {
++pub fn after(
++    seat: &Seat,
++    card: &Card,
++    station: Option<&Interface>,
++    mhz: u32,
++    cancel: &AtomicBool,
++) -> After {
+     let end = serve::after(RECOVERS);
+     loop {
++        if cancel.load(Ordering::Acquire) {
++            return After::Unknown;
++        }
+         let after = look(seat, card, station, mhz);
+         if !matches!(after, After::Down | After::Hung | After::Unknown) || now() >= end {
+             return after;
+         }
+-        sleep(Duration::from_millis(300));
++        let step_end = serve::after(Duration::from_millis(300)).min(end);
++        while now() < step_end {
++            if cancel.load(Ordering::Acquire) {
++                return After::Unknown;
++            }
++            sleep(step_end.saturating_duration_since(now()).min(Duration::from_millis(50)));
++        }
+     }
+ }
+ 
+@@ -115,6 +131,8 @@ fn look(seat: &Seat, card: &Card, station: Option<&Interface>, mhz: u32) -> Afte
+ 
+ /// Why a card couldn't be tried to the end.
+ enum Failed {
++    /// Cancelled for a host Wi-Fi state transition.
++    Cancelled,
+     /// Nothing that says something about the card, in words.
+     Passing(String),
+     /// The card, or its driver, doesn't take it.
+@@ -133,7 +151,10 @@ impl From<io::Error> for Failed {
+ 
+ /// Sends frames for all and for a node that isn't there beside the connection, and waits for the
+ /// outcome of one for the node, as not every driver tells that of a group's.
+-fn frames(place: Place, packets: &Packets) -> Result<Found, Failed> {
++fn frames(place: Place, packets: &Packets, cancel: &AtomicBool) -> Result<Found, Failed> {
++    if cancel.load(Ordering::Acquire) {
++        return Err(Failed::Cancelled);
++    }
+     let (own, nobody) = (random()?, random()?);
+     let (antennas, mhz) = (place.card.antennas, place.mhz);
+     let mut radio = Radio::make(place, own, packets, 0)?;
+@@ -144,6 +165,10 @@ fn frames(place: Place, packets: &Packets) -> Result<Found, Failed> {
+     let group = radiotap::for_all(&all, antennas, mhz);
+     let mut taken = true;
+     for number in 0..4 {
++        if cancel.load(Ordering::Acquire) {
++            radio.end();
++            return Err(Failed::Cancelled);
++        }
+         let one = write_data(nobody, own, number, &[0x60; 40]);
+         let whole = radiotap::for_one(&one);
+         taken &= radio.send(packets, &all, &group).is_ok();
+@@ -154,6 +179,10 @@ fn frames(place: Place, packets: &Packets) -> Result<Found, Failed> {
+     let mut buffer = [0; LONGEST];
+     let mut came = false;
+     while taken && !came && now() < end {
++        if cancel.load(Ordering::Acquire) {
++            radio.end();
++            return Err(Failed::Cancelled);
++        }
+         if let Some(got) = packets.next(&mut buffer) {
+             let got = radiotap::read(got).filter(|g| g.sent.is_some());
+             came = got.and_then(|g| radio.flights.back(g.frame)).is_some();
+@@ -163,7 +192,14 @@ fn frames(place: Place, packets: &Packets) -> Result<Found, Failed> {
+     }
+     let stood = serve::after(STANDS);
+     if came {
+-        sleep(stood.saturating_duration_since(now()));
++        while now() < stood {
++            if cancel.load(Ordering::Acquire) {
++                radio.end();
++                return Err(Failed::Cancelled);
++            }
++            let left = stood.saturating_duration_since(now());
++            sleep(left.min(Duration::from_millis(50)));
++        }
+     }
+     let stands = radio.stands(0);
+     radio.end();
+@@ -240,12 +276,23 @@ fn verdict(saw: &Saw) -> Option<Result<Found, String>> {
+ }
+ 
+ /// Tries the card at `seat` in the place given. The error is why it couldn't be tried now, in words.
+-pub fn run(seat: &Seat, place: Place, packets: &Packets) -> Result<Found, String> {
++pub fn run(
++    seat: &Seat,
++    place: Place,
++    packets: &Packets,
++    cancel: &AtomicBool,
++) -> Result<Found, String> {
+     let (card, there, mhz) = (place.card.clone(), place.there.clone(), place.mhz);
+     let own = station(&card, &there);
+     let (dumps, events) = (seat.dumps(), kernel::events().ok());
+-    let sent = frames(place, packets);
+-    let after = after(seat, &card, own.as_ref(), mhz);
++    let sent = frames(place, packets, cancel);
++    if matches!(sent, Err(Failed::Cancelled)) {
++        if !seat.dumps().is_subset(&dumps) {
++            return Ok(Found::Lost);
++        }
++        return Err("cancelled for host Wi-Fi state change".into());
++    }
++    let after = after(seat, &card, own.as_ref(), mhz, cancel);
+     let there_now = Wifi::new().and_then(|mut wifi| wifi.interfaces());
+     let gone = connected(&card, &there) && there_now.is_ok_and(|now| !connected(&card, &now));
+     let mut chosen = false;
+@@ -267,6 +314,7 @@ pub fn run(seat: &Seat, place: Place, packets: &Packets) -> Result<Found, String
+     }
+     match sent {
+         Ok(found) => Ok(found),
++        Err(Failed::Cancelled) => Err("cancelled for host Wi-Fi state change".into()),
+         Err(Failed::Passing(why)) => Err(why),
+         Err(Failed::Card(e)) => {
+             log::warn!("the Wi-Fi card doesn't take the direct link: {e}");
+diff --git a/guest/wlan/src/RwlnBuild.hpp b/guest/wlan/src/RwlnBuild.hpp
+index 31b774b..76f89ee 100644
+--- a/guest/wlan/src/RwlnBuild.hpp
++++ b/guest/wlan/src/RwlnBuild.hpp
+@@ -35,6 +35,7 @@ static constexpr const char *kRwlnKernels[] = {
+     "xnu-12377.161.14~5",        // macOS 26.6.2 (25G83)
+     "xnu-12377.161.15.700.19~2", // macOS 26.7 (25G229), 26.7.1 (25G241), compared alone
+     "xnu-12377.161.15.701.48~2", // macOS 26.7.2 (25G332); 26.7.3 (25G342) too
++    "xnu-12377.161.15.702.20~3", // macOS 26.7.5 (25G450); 26.7.4 (25G429) too
+ #elif RWLN_AWDL && RWLN_MACOS >= 15
+     "xnu-11417.140.69.713.47~2", // macOS 15.8.2 (24H232); 15.8.3 (24H241) too
+     "xnu-11417.140.69.714.21~3", // macOS 15.8.5 (24H350); 15.8.4 (24H326) too
+diff --git a/guest/wlan/tests/build_test.cpp b/guest/wlan/tests/build_test.cpp
+index 9215d6f..b96d826 100644
+--- a/guest/wlan/tests/build_test.cpp
++++ b/guest/wlan/tests/build_test.cpp
+@@ -57,8 +57,13 @@ int main()
+ 	check(rwlnKernelKnown("root:xnu-12377.161.15.700.19~2/RELEASE_X86_64") == (RWLN_MACOS == 26),
+ 	      "macOS 26.7 and 26.7.1, which have one kernel");
+ 	check(!rwlnKernelKnown("root:xnu-12377.161.15.702.13~1/RELEASE_X86_64"), "a 26.7 of a build we have not seen");
+-	check(rwlnKernelKnown("root:xnu-12377.161.15.702.20~3/RELEASE_X86_64") == (RWLN_MACOS == 26 && !RWLN_AWDL),
++	check(rwlnKernelKnown("root:xnu-12377.161.15.702.20~3/RELEASE_X86_64") == (RWLN_MACOS == 26),
+ 	      "macOS 26.7.5");
++	check(rwlnKernelKnown("Darwin Kernel Version 25.6.0: Fri Nov 20 16:07:39 PST 2026; "
++	                      "root:xnu-12377.161.15.702.20~3/RELEASE_X86_64") == (RWLN_MACOS == 26),
++	      "macOS 26.7.5 full Darwin version");
++	check(!rwlnKernelKnown("root:xnu-12377.161.15.702.20~30/RELEASE_X86_64"),
++	      "a longer build number of 26.7.5's");
+ 	check(!rwlnKernelKnown("root:xnu-12377.161.15.701.48~21/RELEASE_X86_64"), "a longer build number");
+ 	check(rwlnKernelKnown("root:xnu-12377.161.13~4/RELEASE_X86_64") == (RWLN_MACOS == 26 && !RWLN_AWDL),
+ 	      "macOS 26.6.1");

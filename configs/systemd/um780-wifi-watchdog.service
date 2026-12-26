@@ -1,0 +1,8 @@
+[Unit]
+Description=UM780 Wi-Fi gateway self-healing watchdog (stops AWDL on sustained outage)
+After=NetworkManager.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/default/um780-wifi-watchdog
+ExecStart=/usr/local/sbin/um780-wifi-watchdog.sh

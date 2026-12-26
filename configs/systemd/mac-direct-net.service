@@ -1,0 +1,21 @@
+[Unit]
+Description=Temporary direct Ethernet link to Mac Internet Sharing
+After=network-online.target
+ConditionPathExists=/etc/default/mac-direct-net
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=DIRECT_HELPER=/usr/local/sbin/mac-direct-net.sh
+EnvironmentFile=/etc/default/mac-direct-net
+ExecStart=/bin/bash -- ${DIRECT_HELPER} up
+ExecStop=/bin/bash -- ${DIRECT_HELPER} down
+RuntimeDirectory=mac-direct-net
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+CapabilityBoundingSet=CAP_NET_ADMIN
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+
+# 不设置 [Install]，仅供手动 start / stop。请勿在调试中途更换 DIRECT_IFACE。

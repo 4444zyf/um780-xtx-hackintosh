@@ -1,0 +1,11 @@
+[Unit]
+Description=UM780 XTX safe power optimization (EPP balance_power, audio power_save)
+After=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/um780-power-tune.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

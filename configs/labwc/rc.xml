@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<labwc_config>
+  <!-- 自动启用启动时和热插拔的 DP/HDMI 显示输出，并自动聚焦 macOS 窗口 -->
+  <core>
+    <autoEnableOutputs>yes</autoEnableOutputs>
+  </core>
+  <windowRules>
+    <windowRule identifier="reims-vgpu">
+      <action name="Focus" />
+    </windowRule>
+  </windowRules>
+  <!-- 不载入默认键位，留出 Super、Alt+Tab 和 reims 的两个组合键。 -->
+  <keyboard>
+    <keybind key="C-A-t">
+      <action name="Execute" command="foot" />
+    </keybind>
+    <keybind key="C-A-Tab">
+      <action name="NextWindow" />
+    </keybind>
+    <keybind key="C-A-k">
+      <action name="ToggleKeybinds" />
+    </keybind>
+    <keybind key="C-A-S-q">
+      <action name="Exit" />
+    </keybind>
+  </keyboard>
+</labwc_config>
